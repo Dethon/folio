@@ -10,6 +10,7 @@ mod instance;
 mod store;
 mod trace;
 mod ui;
+mod update;
 mod web;
 
 use std::path::PathBuf;
@@ -90,6 +91,7 @@ fn main() -> iced::Result {
     // nothing behind.
     if options.screenshot.is_none() && options.scroll_test.is_none() {
         options.store = Store::of_user();
+        options.updates = true;
 
         // Asked for nothing but a file that is open already, go to it.
         if let Some(file) = &options.file
@@ -97,6 +99,10 @@ fn main() -> iced::Result {
             && instance::show(file)
         {
             return Ok(());
+        }
+
+        if options.file.is_none() {
+            options.file = std::env::var_os(update::REOPEN).map(PathBuf::from);
         }
     }
 

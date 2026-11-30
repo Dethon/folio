@@ -39,6 +39,13 @@ Chrome); the interface is [Iced](https://iced.rs) on the GPU.
   numbers are dropped. Also available without the window:
   `folio --export-markdown in.pdf out.md`.
 
+- **Updates.** Once a day at most, shortly after it starts, Folio asks GitHub
+  whether there is a new release. If its installer put it there, Folio
+  downloads the new one, checks it against the SHA-256 GitHub has for it, and
+  installs it when you choose *Restart to update*, then reopens your document.
+  Any other copy links to the release page. The settings turn this off. It is
+  the only thing Folio itself uses the network for.
+
 `folio --help` lists the command-line options.
 
 ## Installing
@@ -52,6 +59,9 @@ Uninstall from Settings › Apps › Installed apps.
 The installer is not code-signed, so Windows SmartScreen will warn on first
 run: choose *More info*, then *Run anyway*. `Folio-<version>-setup.exe /S`
 installs silently.
+
+Folio updates itself from then on; see *Updates* above. Versions up to 0.3.4
+do not, so those need the new installer run by hand once.
 
 There is also a portable folder, `folio-windows-x64`, that runs from anywhere.
 
@@ -115,6 +125,12 @@ resource file itself, so the cross-build needs no resource compiler.
 
 However it is shipped, `folio.exe` and `pdfium.dll` must stay together.
 
+Installed copies update themselves from the latest GitHub release. For them to
+find it, its tag has to be `v<version>`, and the installer attached under the
+name the script gives it. GitHub works out the checksum on upload.
+`cargo test -- --ignored` downloads and verifies the latest release the same
+way.
+
 ## How it stays fast
 
 - **One engine thread.** PDFium is not thread safe, so a single worker owns it
@@ -152,8 +168,9 @@ However it is shipped, `folio.exe` and `pdfium.dll` must stay together.
   that on the UI thread, and nothing is drawn for them. On the book below
   that is a few hundredths of a millisecond a page; a page of several hundred
   links costs PDFium a few milliseconds to parse, once.
-- **Idle means idle.** There are no timers or animation loops; nothing runs
-  until there is input.
+- **Idle means idle.** There are no recurring timers or animation loops. Once
+  the look for a new version is over, ten seconds in, nothing runs until there
+  is input.
 - **One graphics backend.** On Windows the renderer is pinned to Direct3D 12
   instead of probing Vulkan and OpenGL as well, which saves start-up time and
   about 80 MB. Set `WGPU_BACKEND` to override; `gl` in particular is worth
@@ -176,7 +193,7 @@ Measured on Windows 11 (Ryzen 9 9950X3D, RTX 4090, 240 Hz display) with a
 | Memory of the engine alone, after searching the whole book | 18 MB |
 | Threads | 23 |
 | CPU while idle | 0 |
-| `folio.exe` | 10 MB |
+| `folio.exe` | 11 MB |
 
 The graphics driver is what the two headline numbers are made of, and it is
 the one part that differs from machine to machine: an empty window is 98 MB

@@ -25,6 +25,14 @@ pub struct Settings {
     pub light: bool,
     /// Keep the reader's place in each document.
     pub remember_places: bool,
+    pub check_for_updates: bool,
+    /// When GitHub last answered what the latest version is, in seconds
+    /// since 1970.
+    pub updates_checked: u64,
+    /// The latest version, as it answered then.
+    pub latest_version: Option<String>,
+    /// The version whose announcement was closed.
+    pub dismissed_version: Option<String>,
 }
 
 impl Default for Settings {
@@ -32,6 +40,10 @@ impl Default for Settings {
         Self {
             light: false,
             remember_places: true,
+            check_for_updates: true,
+            updates_checked: 0,
+            latest_version: None,
+            dismissed_version: None,
         }
     }
 }
@@ -73,7 +85,6 @@ impl Store {
         Self { directory }
     }
 
-    #[cfg(test)]
     pub fn directory(&self) -> Option<&Path> {
         self.directory.as_deref()
     }
@@ -224,14 +235,15 @@ pub(crate) mod tests {
 
         store.change(|settings| settings.light = true).unwrap();
         store
-            .change(|settings| settings.remember_places = false)
+            .change(|settings| settings.check_for_updates = false)
             .unwrap();
 
         assert_eq!(
             store.settings(),
             Settings {
                 light: true,
-                remember_places: false,
+                check_for_updates: false,
+                ..Settings::default()
             }
         );
     }

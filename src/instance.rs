@@ -20,15 +20,21 @@ pub fn mark(window: isize, file: Option<FileId>) {
     platform::mark(window, file);
 }
 
+/// Whether another process has a Folio window open.
+pub fn others() -> bool {
+    platform::others()
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
     use std::hash::{DefaultHasher, Hash, Hasher};
 
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetPropW, IsHungAppWindow, IsIconic, SW_RESTORE, SetForegroundWindow,
-        SetPropW, ShowWindowAsync,
+        EnumWindows, GetPropW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, SW_RESTORE,
+        SetForegroundWindow, SetPropW, ShowWindowAsync,
     };
     use windows::core::{BOOL, PCWSTR, w};
 
@@ -113,6 +119,18 @@ mod platform {
         }
     }
 
+    pub fn others() -> bool {
+        let own = unsafe { GetCurrentProcessId() };
+
+        find(|window, _| {
+            let mut process = 0;
+
+            unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+            process != own
+        })
+        .is_some()
+    }
+
     #[cfg(test)]
     mod tests {
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -172,4 +190,8 @@ mod platform {
     }
 
     pub fn mark(_window: isize, _file: Option<FileId>) {}
+
+    pub fn others() -> bool {
+        false
+    }
 }

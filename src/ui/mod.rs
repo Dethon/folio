@@ -124,8 +124,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
 
-    if let Some(toast) = &app.toast {
-        main = main.push(at_bottom(toast_view(palette, toast)));
+    let toast = app.toast.as_ref().map(|toast| toast_view(palette, toast));
+    let update = settings::announcement(app);
+
+    if toast.is_some() || update.is_some() {
+        main = main.push(at_bottom(
+            column![]
+                .push(toast)
+                .push(update)
+                .spacing(8)
+                .align_x(Center)
+                .into(),
+        ));
     }
 
     let main: Element<'_, Message> = main.into();

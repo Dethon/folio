@@ -31,8 +31,15 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 resvg = { version = "0.45", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+
+# For updates. Windows brings its own TLS, so the cross-build needs no C
+# toolchain and the program no certificates.
+[target.'cfg(not(windows))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "win-system-proxy"] }
 libloading = "0.8"
 memmap2 = "0.9"
 windows = { version = "0.62", features = [

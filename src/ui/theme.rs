@@ -198,12 +198,17 @@ pub fn primary_button(palette: Palette, status: button::Status) -> button::Style
     let background = match status {
         button::Status::Hovered => iced::theme::palette::mix(palette.accent, palette.text, 0.12),
         button::Status::Pressed => iced::theme::palette::mix(palette.accent, palette.canvas, 0.15),
-        _ => palette.accent,
+        button::Status::Disabled => palette.hover,
+        button::Status::Active => palette.accent,
     };
 
     button::Style {
         background: Some(background.into()),
-        text_color: palette.on_accent,
+        text_color: if status == button::Status::Disabled {
+            palette.faint
+        } else {
+            palette.on_accent
+        },
         border: border::rounded(RADIUS),
         ..button::Style::default()
     }

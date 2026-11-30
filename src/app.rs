@@ -1,6 +1,7 @@
 //! Application state and the message loop.
 
 mod slides;
+mod updates;
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -22,7 +23,9 @@ use crate::trace;
 use crate::ui::theme::Palette;
 use crate::ui::viewer::{Fit, Interaction, Place, Viewer};
 use crate::ui::{self, icon, sidebar};
+use crate::update::Found;
 use crate::web;
+use updates::Updates;
 
 /// Options taken from the command line.
 #[derive(Debug, Clone, Default)]
@@ -52,6 +55,8 @@ pub struct Options {
     pub slides: bool,
     /// Where settings and places are kept; by default, nowhere.
     pub store: Store,
+    /// Whether new versions may be looked for, should the settings agree.
+    pub updates: bool,
 }
 
 /// Carries a value that cannot be cloned through a message, which must be.
@@ -108,6 +113,17 @@ pub enum Message {
     ToggleSettings,
     RememberPlaces(bool),
     ForgetPlaces,
+    CheckForUpdates(bool),
+    /// It is time to look for a new version, if it has been a while.
+    UpdatesDue,
+    CheckNow,
+    UpdateFound {
+        found: Found,
+        asked: bool,
+    },
+    InstallUpdate,
+    OpenReleasePage,
+    DismissUpdate,
     Find,
     FindInput(String),
     /// Enter in the find field.
@@ -177,6 +193,7 @@ pub struct App {
     /// The settings when last read: other windows may have changed them.
     pub settings: Settings,
     pub settings_open: bool,
+    pub updates: Updates,
     /// The document that was open when the places were cleared, which is not
     /// to be remembered after all.
     forgotten: Option<u64>,
@@ -238,6 +255,7 @@ impl App {
 
         let store = options.store.clone();
         let settings = store.settings();
+        let look_for_updates = options.updates;
 
         let mut app = Self {
             engine,
@@ -257,6 +275,7 @@ impl App {
             store,
             settings,
             settings_open: false,
+            updates: Updates::default(),
             forgotten: None,
             turned: 0.0,
             modifiers: keyboard::Modifiers::default(),
@@ -297,7 +316,13 @@ impl App {
             .and_then(window::scale_factor)
             .map(Message::ScaleFactor);
 
-        (app, Task::batch([events, scale]))
+        let updates = if look_for_updates {
+            updates::schedule()
+        } else {
+            Task::none()
+        };
+
+        (app, Task::batch([events, scale, updates]))
     }
 
     pub fn title(&self) -> String {
@@ -430,13 +455,6 @@ impl App {
             ),
             progress: None,
         });
-    }
-
-    /// Whether the document is being exported or printed.
-    pub fn is_working(&self) -> bool {
-        self.toast
-            .as_ref()
-            .is_some_and(|toast| toast.progress.is_some())
     }
 
     /// Goes where a link leads.
@@ -771,6 +789,7 @@ impl App {
                 // Another window may have changed them.
                 if self.settings_open {
                     self.settings = self.store.settings();
+                    self.updates.status = None;
                 }
             }
             Message::RememberPlaces(remember) => {
@@ -786,6 +805,15 @@ impl App {
                     Tone::Error,
                 ),
             },
+            Message::CheckForUpdates(check) => {
+                self.change_settings(|settings| settings.check_for_updates = check);
+            }
+            Message::UpdatesDue => return self.updates_due(),
+            Message::CheckNow => return self.check_for_updates(true),
+            Message::UpdateFound { found, asked } => self.update_found(found, asked),
+            Message::InstallUpdate => return self.install_update(),
+            Message::OpenReleasePage => self.open_release_page(),
+            Message::DismissUpdate => self.dismiss_update(),
             Message::Find => return self.open_find(),
             Message::FindInput(query) => {
                 self.find.query = query;
