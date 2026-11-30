@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::file_id::FileId;
+
 pub use text::{Anchor, Granularity, Link, PageText, Rect, Target};
 
 /// Edge length of a render tile in device pixels.
@@ -93,6 +95,8 @@ pub struct DocInfo {
     pub title: String,
     pub pages: Vec<PageSize>,
     pub outline: Vec<OutlineItem>,
+    /// Which file it is, if that can be told.
+    pub file: Option<FileId>,
 }
 
 /// One occurrence of a search query.
@@ -390,6 +394,7 @@ pub(crate) mod tests {
                 title: String::new(),
                 pages: Vec::new(),
                 outline: Vec::new(),
+                file: None,
             }),
         };
 

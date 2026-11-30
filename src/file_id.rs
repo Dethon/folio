@@ -3,7 +3,7 @@
 use std::path::Path;
 
 /// The volume a file is on, and its number there.
-type FileId = (u64, u64);
+pub type FileId = (u64, u64);
 
 /// Whether two paths lead to one existing file. Comparing the paths, even
 /// resolved, would not do: a hard link is the same file under another name,
@@ -16,14 +16,14 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn file_id(path: &Path) -> std::io::Result<FileId> {
+pub fn file_id(path: &Path) -> std::io::Result<FileId> {
     use std::os::unix::fs::MetadataExt;
 
     path.metadata().map(|file| (file.dev(), file.ino()))
 }
 
 #[cfg(windows)]
-fn file_id(path: &Path) -> std::io::Result<FileId> {
+pub fn file_id(path: &Path) -> std::io::Result<FileId> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;

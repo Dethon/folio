@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pdfium_render::prelude::*;
 
-use crate::file_id::same_file;
+use crate::file_id::{file_id, same_file};
 use crate::trace;
 
 use super::table::Rule;
@@ -257,6 +257,7 @@ fn describe(document: &PdfDocument, id: u64, path: &Path) -> DocInfo {
         title,
         pages,
         outline,
+        file: file_id(path).ok(),
     }
 }
 

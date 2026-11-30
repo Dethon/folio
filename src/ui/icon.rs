@@ -58,6 +58,9 @@ icons! {
     Close => "x",
     Search => "search",
     ChevronUp => "chevron-up",
+    TwoUp => "book-open",
+    Slides => "presentation",
+    Settings => "settings",
 }
 
 /// Device pixels per logical pixel, as `f32` bits. Widgets are not told the

@@ -1,4 +1,5 @@
-//! The page view: continuous scrolling over a virtualised stack of pages.
+//! The page view: continuous scrolling over a virtualised stack of pages,
+//! one to a row or two, or a page at a time as slides.
 //!
 //! [`Viewer`] holds the state — layout, scroll position, zoom, the tile cache
 //! and the selection — and [`view`] returns a widget that paints it and
@@ -9,6 +10,7 @@
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::advanced::image::{self, Renderer as _};
 use iced::advanced::layout::{self, Layout};
@@ -21,6 +23,7 @@ use iced::mouse;
 use iced::window;
 use iced::{Border, Color, Element, Event, Length, Point, Rectangle, Shadow, Size, Vector, border};
 use lru::LruCache;
+use serde::{Deserialize, Serialize};
 
 use crate::engine::text::{self, Rect};
 use crate::engine::{
@@ -29,11 +32,14 @@ use crate::engine::{
 };
 use crate::trace;
 use crate::ui::theme::Palette;
+use crate::ui::wheel;
 
 /// Space around the page stack, in logical pixels.
 const MARGIN: f32 = 20.0;
-/// Space between pages.
+/// Space between pages, whether above one another or side by side.
 const GAP: f32 = 14.0;
+/// Space left above a page gone to, so it reads as the top of one.
+const LEAD: f32 = GAP;
 /// Logical pixels per point at 100 %.
 const POINT: f32 = 96.0 / 72.0;
 
@@ -56,25 +62,48 @@ const THUMBNAIL_SPARE: usize = 12;
 const SCROLLBAR_WIDTH: f32 = 8.0;
 const SCROLLBAR_INSET: f32 = 3.0;
 const SCROLLBAR_MIN: f32 = 36.0;
-/// Distance a mouse wheel notch scrolls.
-const WHEEL_LINE: f32 = 56.0;
 /// How far the cursor may stray between press and release for the two to
 /// count as a click.
 const CLICK_SLACK: f32 = 4.0;
+/// How long the cursor stays over a slide once it has come to rest.
+const CURSOR_REST: Duration = Duration::from_secs(2);
 
 /// How close to the viewport's edges a search match may sit before the view
 /// moves to show it. The top allows for the find bar floating there.
 const REVEAL_TOP: f64 = 72.0;
 const REVEAL_EDGE: f64 = 32.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Fit {
-    /// Zoom follows the window so the widest page fills it.
+    /// Zoom follows the window so the widest page, or pair, fills it.
     #[default]
     Width,
     /// Zoom follows the window so a whole page is visible.
     Page,
     Manual,
+}
+
+/// Where in a document the reader is, and how they are viewing it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Place {
+    pub page: u32,
+    /// How far down the page the view starts, in points. Less than nothing
+    /// in the margin above it.
+    pub top: f32,
+    pub zoom: f32,
+    pub fit: Fit,
+    pub two_up: bool,
+}
+
+/// Pages being shown one at a time.
+#[derive(Debug, Clone, Copy)]
+struct Slides {
+    page: u32,
+    /// Where the reader was before, to go back to.
+    before: Place,
+    before_x: f64,
+    /// The page they were on then.
+    started: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,9 +120,13 @@ struct Tile {
 
 pub struct Viewer {
     doc: Option<Arc<DocInfo>>,
-    /// `offsets[i]` is the summed height in points of the pages before `i`.
+    /// Whether pages are shown two to a row.
+    two_up: bool,
+    /// `offsets[i]` is the summed height in points of the rows before `i`.
     offsets: Vec<f64>,
+    /// Width in points of the widest row, less any gap between its pages.
     widest: f32,
+    slides: Option<Slides>,
     zoom: f32,
     fit: Fit,
     /// Content position at the viewport's top-left, in logical pixels.
@@ -131,8 +164,10 @@ impl Default for Viewer {
     fn default() -> Self {
         Self {
             doc: None,
+            two_up: false,
             offsets: vec![0.0],
             widest: 1.0,
+            slides: None,
             zoom: 1.0,
             fit: Fit::Width,
             scroll_x: 0.0,
@@ -162,18 +197,10 @@ impl Viewer {
     }
 
     pub fn set_document(&mut self, doc: Arc<DocInfo>) {
-        let mut offsets = Vec::with_capacity(doc.pages.len() + 1);
-        let mut total = 0.0f64;
-
-        offsets.push(0.0);
-        for page in &doc.pages {
-            total += page.height as f64;
-            offsets.push(total);
-        }
-
-        self.widest = doc.pages.iter().map(|page| page.width).fold(1.0, f32::max);
-        self.offsets = offsets;
         self.doc = Some(doc);
+        self.slides = None;
+        self.two_up = false;
+        self.measure_rows();
         self.tiles.clear();
         self.tile_bytes = 0;
         self.received = 0;
@@ -193,6 +220,25 @@ impl Viewer {
             self.fit = Fit::Manual;
             self.zoom = 1.25;
         }
+    }
+
+    fn measure_rows(&mut self) {
+        let rows = self.row_count();
+        let mut offsets = Vec::with_capacity(rows as usize + 1);
+        let mut total = 0.0f64;
+
+        self.widest = 1.0;
+        offsets.push(0.0);
+
+        for row in 0..rows {
+            let width = self.row(row).map(|page| self.size(page).width).sum();
+
+            self.widest = self.widest.max(width);
+            total += self.row_height(row) as f64;
+            offsets.push(total);
+        }
+
+        self.offsets = offsets;
     }
 
     /// Whether the size of the view is known yet.
@@ -238,6 +284,10 @@ impl Viewer {
         self.fit
     }
 
+    pub fn is_two_up(&self) -> bool {
+        self.two_up
+    }
+
     /// Logical pixels per point.
     fn ppp(&self) -> f64 {
         (self.zoom * POINT) as f64
@@ -245,25 +295,100 @@ impl Viewer {
 
     /// Device pixels per point: the scale tiles are rendered at.
     fn device_scale(&self) -> f32 {
-        self.zoom * POINT * self.scale_factor
+        self.device_scale_at(self.zoom)
     }
 
+    fn device_scale_at(&self, zoom: f32) -> f32 {
+        zoom * POINT * self.scale_factor
+    }
+
+    // --- Layout -----------------------------------------------------------
+
+    /// Pages to a row.
+    fn columns(&self) -> u32 {
+        if self.two_up { 2 } else { 1 }
+    }
+
+    fn row_count(&self) -> u32 {
+        self.page_count().div_ceil(self.columns())
+    }
+
+    fn row_of(&self, page: u32) -> u32 {
+        page / self.columns()
+    }
+
+    /// The pages of a row, left to right.
+    fn row(&self, row: u32) -> Range<u32> {
+        let first = row * self.columns();
+
+        first..(first + self.columns()).min(self.page_count())
+    }
+
+    /// Height of a row in points: that of its tallest page.
+    fn row_height(&self, row: u32) -> f32 {
+        self.row(row)
+            .map(|page| self.size(page).height)
+            .fold(0.0, f32::max)
+    }
+
+    fn row_top(&self, row: u32) -> f64 {
+        MARGIN as f64 + self.offsets[row as usize] * self.ppp() + row as f64 * GAP as f64
+    }
+
+    /// The gap between the pages of a row, if any row has two.
+    fn gutter(&self) -> f32 {
+        if self.two_up && self.page_count() > 1 {
+            GAP
+        } else {
+            0.0
+        }
+    }
+
+    /// Top edge of a page. A slide is in the middle of the view; otherwise
+    /// the pages of a row line up along their tops.
     fn page_top(&self, page: u32) -> f64 {
-        MARGIN as f64 + self.offsets[page as usize] * self.ppp() + page as f64 * GAP as f64
+        if self.slides.is_some() {
+            (self.viewport.height as f64 - self.size(page).height as f64 * self.ppp()) / 2.0
+        } else {
+            self.row_top(self.row_of(page))
+        }
+    }
+
+    /// Left edge of a page: each row is centred, as a whole.
+    fn page_left(&self, page: u32) -> f64 {
+        let width = |page| self.size(page).width as f64 * self.ppp();
+
+        if self.slides.is_some() {
+            return (self.viewport.width as f64 - width(page)) / 2.0;
+        }
+
+        let row = self.row(self.row_of(page));
+        let before: f64 = (row.start..page).map(|page| width(page) + GAP as f64).sum();
+        let whole = row.map(|page| width(page) + GAP as f64).sum::<f64>() - GAP as f64;
+
+        (self.content_width() - whole) / 2.0 + before
     }
 
     fn content_height(&self) -> f64 {
-        let pages = self.page_count();
-
-        if pages == 0 {
-            return 0.0;
+        if self.slides.is_some() {
+            return self.viewport.height as f64;
         }
 
-        self.page_top(pages - 1) + self.size(pages - 1).height as f64 * self.ppp() + MARGIN as f64
+        match self.row_count().checked_sub(1) {
+            Some(last) => {
+                self.row_top(last) + self.row_height(last) as f64 * self.ppp() + MARGIN as f64
+            }
+            None => 0.0,
+        }
     }
 
     fn content_width(&self) -> f64 {
-        (self.widest as f64 * self.ppp() + 2.0 * MARGIN as f64).max(self.viewport.width as f64)
+        if self.slides.is_some() {
+            return self.viewport.width as f64;
+        }
+
+        (self.widest as f64 * self.ppp() + (self.gutter() + 2.0 * MARGIN) as f64)
+            .max(self.viewport.width as f64)
     }
 
     fn max_scroll(&self) -> (f64, f64) {
@@ -280,19 +405,13 @@ impl Viewer {
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
     }
 
-    /// The first page whose bottom edge is below `y` (content space).
-    fn page_at(&self, y: f64) -> u32 {
-        let pages = self.page_count();
-
-        if pages == 0 {
-            return 0;
-        }
-
-        let (mut low, mut high) = (0u32, pages - 1);
+    /// The first row whose bottom edge is below `y` (content space).
+    fn row_at(&self, y: f64) -> u32 {
+        let (mut low, mut high) = (0u32, self.row_count().saturating_sub(1));
 
         while low < high {
             let middle = (low + high) / 2;
-            let bottom = self.page_top(middle) + self.size(middle).height as f64 * self.ppp();
+            let bottom = self.row_top(middle) + self.row_height(middle) as f64 * self.ppp();
 
             if bottom < y {
                 low = middle + 1;
@@ -304,6 +423,31 @@ impl Viewer {
         low
     }
 
+    /// The first page of the row at `y`.
+    fn page_at(&self, y: f64) -> u32 {
+        match self.slides {
+            Some(slides) => slides.page,
+            None => self.row(self.row_at(y)).start,
+        }
+    }
+
+    /// The page nearest a viewport position.
+    fn page_near(&self, point: Point) -> u32 {
+        let first = self.page_at(self.scroll_y + point.y as f64);
+
+        if self.slides.is_some() {
+            return first;
+        }
+
+        // Pages side by side meet halfway across the gap between them.
+        let x = self.scroll_x + point.x as f64 + GAP as f64 / 2.0;
+
+        self.row(self.row_of(first))
+            .rev()
+            .find(|page| x >= self.page_left(*page))
+            .unwrap_or(first)
+    }
+
     fn pages_between(&self, top: f64, bottom: f64) -> Range<u32> {
         let pages = self.page_count();
 
@@ -311,14 +455,20 @@ impl Viewer {
             return 0..0;
         }
 
-        let first = self.page_at(top);
-        let mut last = self.page_at(bottom);
+        if let Some(slides) = self.slides {
+            return slides.page..slides.page + 1;
+        }
 
-        if self.page_top(last) <= bottom {
+        let first = self.row_at(top);
+        let mut last = self.row_at(bottom);
+
+        if self.row_top(last) <= bottom {
             last += 1;
         }
 
-        first..last.clamp(first, pages)
+        let last = last.max(first);
+
+        first * self.columns()..(last * self.columns()).min(pages)
     }
 
     pub fn visible_pages(&self) -> Range<u32> {
@@ -337,7 +487,7 @@ impl Viewer {
         let size = self.size(page);
         let scale = self.scale_factor as f64;
         let (width, height) = page_pixels(size, self.device_scale());
-        let x = (self.content_width() - size.width as f64 * self.ppp()) / 2.0 - self.scroll_x;
+        let x = self.page_left(page) - self.scroll_x;
         let y = self.page_top(page) - self.scroll_y;
 
         (
@@ -375,7 +525,7 @@ impl Viewer {
 
     /// Scrolls by a fraction of the viewport height.
     pub fn scroll_by_viewport(&mut self, fraction: f32) {
-        self.scroll_by(0.0, (self.viewport.height - 40.0).max(40.0) * fraction);
+        self.scroll_by(0.0, wheel::screenful(self.viewport.height) * fraction);
     }
 
     pub fn scroll_to_fraction(&mut self, fraction: f32) {
@@ -395,12 +545,180 @@ impl Viewer {
         }
 
         let page = page.min(self.page_count() - 1);
+
+        if self.slides.is_some() {
+            self.show_slide(page);
+            return;
+        }
+
         let down = top.map_or(0.0, |top| top.clamp(0.0, self.size(page).height) as f64);
 
-        // Leave the gap above the page in view, so it reads as a page top.
-        self.scroll_y = self.page_top(page) + down * self.ppp() - GAP.min(MARGIN) as f64;
+        self.scroll_y = self.page_top(page) + down * self.ppp() - LEAD as f64;
+
+        // Zoomed in, the page may be off to the side of the one beside it.
+        if self.two_up {
+            let left = self.page_left(page);
+            let right = left + self.size(page).width as f64 * self.ppp();
+
+            if right <= self.scroll_x || left >= self.scroll_x + self.viewport.width as f64 {
+                self.scroll_x = left - LEAD as f64;
+            }
+        }
+
         self.clamp();
     }
+
+    /// Where the reader is, to be [`restore`]d another time. While slides
+    /// are being shown, where they would be without them.
+    ///
+    /// [`restore`]: Self::restore
+    pub fn place(&self) -> Place {
+        if let Some(slides) = self.slides {
+            return if self.row_of(slides.page) == self.row_of(slides.started) {
+                slides.before
+            } else {
+                Place {
+                    page: slides.page,
+                    top: 0.0,
+                    ..slides.before
+                }
+            };
+        }
+
+        let line = self.scroll_y + LEAD as f64;
+        // A hair further down, so that a page just gone to counts as reached.
+        let page = self.page_at(line + 1.0);
+
+        Place {
+            page,
+            top: ((line - self.page_top(page)) / self.ppp()) as f32,
+            zoom: self.zoom,
+            fit: self.fit,
+            two_up: self.two_up,
+        }
+    }
+
+    /// Goes back to a place, as near as the document and the view allow:
+    /// neither need be as they were.
+    pub fn restore(&mut self, place: Place) {
+        if self.page_count() == 0 || self.slides.is_some() {
+            return;
+        }
+
+        if self.two_up != place.two_up {
+            self.two_up = place.two_up;
+            self.measure_rows();
+        }
+
+        let page = place.page.min(self.page_count() - 1);
+        let down = place.top.min(self.size(page).height) as f64;
+
+        let go = |viewer: &mut Self| {
+            viewer.scroll_y = viewer.page_top(page) + down * viewer.ppp() - LEAD as f64;
+            viewer.clamp();
+        };
+
+        self.fit = place.fit;
+        self.apply_zoom(place.zoom, None);
+        go(self);
+
+        // Fitting a page takes being on it.
+        if self.fit != Fit::Manual {
+            self.refit();
+            go(self);
+        }
+    }
+
+    /// Shows pages two to a row, or one.
+    pub fn set_two_up(&mut self, two_up: bool) {
+        self.restore(Place {
+            two_up,
+            ..self.place()
+        });
+
+        // At the zoom one page was read at, two may not fit side by side.
+        if self.two_up && self.fit == Fit::Manual && self.max_scroll().0 > 0.0 {
+            self.set_fit(Fit::Width);
+        }
+    }
+
+    // --- Slides -----------------------------------------------------------
+
+    /// The page being shown as a slide, if any is.
+    pub fn slide(&self) -> Option<u32> {
+        self.slides.map(|slides| slides.page)
+    }
+
+    /// Starts showing pages one at a time, each as large as fits.
+    pub fn start_slides(&mut self, page: u32) {
+        if self.page_count() == 0 || self.slides.is_some() {
+            return;
+        }
+
+        self.slides = Some(Slides {
+            page,
+            before: self.place(),
+            before_x: self.scroll_x,
+            started: self.current_page(),
+        });
+        self.heading = 1.0;
+        self.show_slide(page);
+    }
+
+    /// Moves on by a number of slides, or back, as far as there are any.
+    pub fn step_slide(&mut self, step: i32) {
+        if let Some(page) = self.slide() {
+            self.show_slide(page.saturating_add_signed(step));
+        }
+    }
+
+    fn show_slide(&mut self, page: u32) {
+        let page = page.min(self.page_count().saturating_sub(1));
+
+        if let Some(slides) = self.slides.as_mut() {
+            if page != slides.page {
+                self.heading = if page < slides.page { -1.0 } else { 1.0 };
+                slides.page = page;
+            }
+
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+            self.fit_slide();
+        }
+    }
+
+    fn fit_slide(&mut self) {
+        if let Some(page) = self.slide() {
+            self.stale_scale = Some(self.device_scale().to_bits());
+            self.zoom = self.slide_zoom(page);
+        }
+    }
+
+    /// The zoom at which a page fills the view.
+    fn slide_zoom(&self, page: u32) -> f32 {
+        let size = self.size(page);
+        let width = self.viewport.width / (size.width * POINT);
+        let height = self.viewport.height / (size.height * POINT);
+
+        width.min(height).clamp(MIN_ZOOM, MAX_ZOOM)
+    }
+
+    /// Goes back to reading: from the last slide shown, or if that is where
+    /// it all started, from the very same place.
+    pub fn end_slides(&mut self) {
+        let place = self.place();
+
+        if let Some(slides) = self.slides.take() {
+            self.restore(place);
+
+            if place == slides.before {
+                self.scroll_x = slides.before_x;
+                self.clamp();
+            }
+        }
+    }
+
+    // --- Moving about -----------------------------------------------------
 
     pub fn go_to_start(&mut self) {
         self.scroll_y = 0.0;
@@ -419,7 +737,9 @@ impl Viewer {
 
         self.viewport = size;
 
-        if self.fit != Fit::Manual {
+        if self.slides.is_some() {
+            self.fit_slide();
+        } else if self.fit != Fit::Manual {
             self.refit();
         }
 
@@ -445,13 +765,14 @@ impl Viewer {
             return None;
         }
 
-        let width = (self.viewport.width - 2.0 * MARGIN - SCROLLBAR_WIDTH) / (self.widest * POINT);
+        let width = (self.viewport.width - 2.0 * MARGIN - SCROLLBAR_WIDTH - self.gutter())
+            / (self.widest * POINT);
 
         match fit {
             Fit::Width => Some(width),
             Fit::Page => {
-                let page = self.size(self.current_page());
-                let height = (self.viewport.height - 2.0 * MARGIN) / (page.height * POINT);
+                let row = self.row_height(self.row_of(self.current_page()));
+                let height = (self.viewport.height - 2.0 * MARGIN) / (row * POINT);
 
                 Some(width.min(height))
             }
@@ -467,6 +788,10 @@ impl Viewer {
     }
 
     pub fn set_fit(&mut self, fit: Fit) {
+        if self.slides.is_some() {
+            return;
+        }
+
         self.fit = fit;
 
         let page = self.current_page();
@@ -480,6 +805,10 @@ impl Viewer {
     /// Zooms keeping the document point under `anchor` (viewport space)
     /// where it is; the viewport centre when `None`.
     pub fn zoom_to(&mut self, zoom: f32, anchor: Option<Point>) {
+        if self.slides.is_some() {
+            return;
+        }
+
         self.fit = Fit::Manual;
         self.apply_zoom(zoom, anchor);
     }
@@ -522,19 +851,17 @@ impl Viewer {
             self.viewport.height / 2.0,
         ));
 
-        // Express the anchored point independently of zoom: a page, an
-        // offset into it in points, and a horizontal offset from the centre.
-        let content_y = self.scroll_y + anchor.y as f64;
-        let page = self.page_at(content_y);
-        let into_page = (content_y - self.page_top(page)) / self.ppp();
-        let from_centre =
-            (self.scroll_x + anchor.x as f64 - self.content_width() / 2.0) / self.ppp();
+        // Express the anchored point independently of zoom: a page, and an
+        // offset from its top-left corner in points.
+        let page = self.page_near(anchor);
+        let across = (self.scroll_x + anchor.x as f64 - self.page_left(page)) / self.ppp();
+        let down = (self.scroll_y + anchor.y as f64 - self.page_top(page)) / self.ppp();
 
         self.stale_scale = Some(self.device_scale().to_bits());
         self.zoom = zoom;
 
-        self.scroll_y = self.page_top(page) + into_page * self.ppp() - anchor.y as f64;
-        self.scroll_x = self.content_width() / 2.0 + from_centre * self.ppp() - anchor.x as f64;
+        self.scroll_x = self.page_left(page) + across * self.ppp() - anchor.x as f64;
+        self.scroll_y = self.page_top(page) + down * self.ppp() - anchor.y as f64;
         self.clamp();
     }
 
@@ -644,23 +971,27 @@ impl Viewer {
             }
         }
 
-        // Prefetch ahead, then a little behind.
-        let span = self.viewport.height as f64;
-        let (ahead, behind) = if self.heading >= 0.0 {
-            ((bottom, bottom + span), (top - span * 0.5, top))
+        if let Some(page) = self.slide() {
+            self.prefetch_slides(page, &mut wanted.tiles);
         } else {
-            ((top - span, top), (bottom, bottom + span * 0.5))
-        };
+            // Prefetch ahead, then a little behind.
+            let span = self.viewport.height as f64;
+            let (ahead, behind) = if self.heading >= 0.0 {
+                ((bottom, bottom + span), (top - span * 0.5, top))
+            } else {
+                ((top - span, top), (bottom, bottom + span * 0.5))
+            };
 
-        for (from, to) in [ahead, behind] {
-            collect(
-                self,
-                from.max(0.0),
-                to.min(self.content_height()),
-                &mut tiles,
-            );
-            tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
-            wanted.tiles.extend(tiles.drain(..).map(|(_, key)| key));
+            for (from, to) in [ahead, behind] {
+                collect(
+                    self,
+                    from.max(0.0),
+                    to.min(self.content_height()),
+                    &mut tiles,
+                );
+                tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+                wanted.tiles.extend(tiles.drain(..).map(|(_, key)| key));
+            }
         }
 
         if complete {
@@ -683,6 +1014,42 @@ impl Viewer {
         }
 
         wanted
+    }
+
+    /// Asks for what is missing of the slides either side of `page`, at the
+    /// size each will be shown: first the one being headed for.
+    fn prefetch_slides(&mut self, page: u32, missing: &mut Vec<TileKey>) {
+        let next = Some(page + 1).filter(|next| *next < self.page_count());
+        let previous = page.checked_sub(1);
+
+        let order = if self.heading >= 0.0 {
+            [next, previous]
+        } else {
+            [previous, next]
+        };
+
+        for page in order.into_iter().flatten() {
+            let scale = self.device_scale_at(self.slide_zoom(page));
+            let (width, height) = page_pixels(self.size(page), scale);
+
+            for row in 0..height.div_ceil(TILE) as u16 {
+                for col in 0..width.div_ceil(TILE) as u16 {
+                    let key = TileKey {
+                        page,
+                        scale: scale.to_bits(),
+                        col,
+                        row,
+                    };
+
+                    if let Some(tile) = self.tiles.get(&key) {
+                        self.needed += tile.bytes;
+                    } else {
+                        self.needed += (TILE * TILE * 4) as usize;
+                        missing.push(key);
+                    }
+                }
+            }
+        }
     }
 
     /// Bytes of rendered tiles to keep: those the view and its prefetch
@@ -755,7 +1122,7 @@ impl Viewer {
             return None;
         }
 
-        let page = self.page_at(self.scroll_y + point.y as f64);
+        let page = self.page_near(point);
         let rect = self.page_rect(page);
         let size = self.size(page);
 
@@ -994,7 +1361,7 @@ impl Viewer {
     /// Scrolls just enough to bring a rectangle of a page (in points) into
     /// comfortable view; not at all if it already is.
     fn reveal(&mut self, page: u32, rect: Rect) {
-        if page >= self.page_count() || self.viewport.height <= 0.0 {
+        if page >= self.page_count() || self.viewport.height <= 0.0 || self.slides.is_some() {
             return;
         }
 
@@ -1012,9 +1379,8 @@ impl Viewer {
             self.scroll_y = target;
         }
 
-        let page_left = (self.content_width() - self.size(page).width as f64 * ppp) / 2.0;
-        let left = page_left + rect.x0 as f64 * ppp;
-        let right = page_left + rect.x1 as f64 * ppp;
+        let left = self.page_left(page) + rect.x0 as f64 * ppp;
+        let right = self.page_left(page) + rect.x1 as f64 * ppp;
 
         if left < self.scroll_x + REVEAL_EDGE || right > self.scroll_x + width - REVEAL_EDGE {
             self.scroll_x = left - width / 3.0;
@@ -1056,6 +1422,11 @@ pub enum Interaction {
     Scrolled {
         dx: f32,
         dy: f32,
+    },
+    /// The wheel was turned over a slide, by so many notches: more than
+    /// none towards the next.
+    Turned {
+        notches: f32,
     },
     Zoomed {
         factor: f32,
@@ -1111,6 +1482,8 @@ enum Drag {
     },
     /// Dragging the scrollbar thumb, grabbed this far below its top.
     Scrollbar { grab: f32 },
+    /// Moving the pages with the middle button, last from this point.
+    Pan { from: Point },
 }
 
 #[derive(Default)]
@@ -1119,6 +1492,10 @@ struct State {
     modifiers: keyboard::Modifiers,
     drag: Drag,
     last_click: Option<click::Click>,
+    /// When the cursor last moved over a slide, or the first was shown.
+    moved: Option<Instant>,
+    /// The cursor has been at rest over a slide for long enough to hide.
+    hidden: bool,
 }
 
 impl<Message> View<'_, Message> {
@@ -1169,6 +1546,30 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for View<'_, Message>
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
         let local = |point: Point| Point::new(point.x - bounds.x, point.y - bounds.y);
+        let slides = self.viewer.slides.is_some();
+
+        if slides {
+            match event {
+                Event::Mouse(_) => {
+                    let now = Instant::now();
+
+                    state.moved = Some(now);
+                    state.hidden = false;
+                    shell.request_redraw_at(now + CURSOR_REST);
+                }
+                Event::Window(window::Event::RedrawRequested(now)) => {
+                    let rested = *state.moved.get_or_insert(*now) + CURSOR_REST;
+
+                    state.hidden = *now >= rested;
+
+                    if !state.hidden {
+                        shell.request_redraw_at(rested);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut publish = |interaction| shell.publish((self.on_interaction)(interaction));
 
         match event {
@@ -1188,14 +1589,22 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for View<'_, Message>
                     return;
                 };
 
+                let notches = match *delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y,
+                    mouse::ScrollDelta::Pixels { y, .. } => y / wheel::NOTCH,
+                };
                 let (dx, dy) = match *delta {
-                    mouse::ScrollDelta::Lines { x, y } => (x * WHEEL_LINE, y * WHEEL_LINE),
+                    mouse::ScrollDelta::Lines { x, y } => {
+                        (x * wheel::NOTCH, y * wheel::notch(bounds.height))
+                    }
                     mouse::ScrollDelta::Pixels { x, y } => (x, y),
                 };
 
-                if state.modifiers.command() {
+                if slides {
+                    publish(Interaction::Turned { notches: -notches });
+                } else if state.modifiers.command() {
                     publish(Interaction::Zoomed {
-                        factor: (dy / WHEEL_LINE * 0.12).exp(),
+                        factor: (notches * 0.12).exp(),
                         at: position,
                     });
                 } else if state.modifiers.shift() {
@@ -1206,7 +1615,23 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for View<'_, Message>
 
                 shell.capture_event();
             }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
+                if state.drag == Drag::None && !slides =>
+            {
+                if let Some(from) = cursor.position_in(bounds) {
+                    state.drag = Drag::Pan { from };
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle))
+            | Event::Window(window::Event::Unfocused)
+                if matches!(state.drag, Drag::Pan { .. }) =>
+            {
+                state.drag = Drag::None;
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if !matches!(state.drag, Drag::Pan { .. }) =>
+            {
                 let Some(position) = cursor.position_in(bounds) else {
                     return;
                 };
@@ -1273,10 +1698,20 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for View<'_, Message>
                         });
                     }
                 }
+                Drag::Pan { from } => {
+                    let at = local(*position);
+                    let moved = *from - at;
+
+                    *from = at;
+                    publish(Interaction::Scrolled {
+                        dx: moved.x,
+                        dy: moved.y,
+                    });
+                }
                 Drag::None => {}
             },
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if state.drag != Drag::None =>
+                if matches!(state.drag, Drag::Select { .. } | Drag::Scrollbar { .. }) =>
             {
                 let drag = std::mem::take(&mut state.drag);
 
@@ -1301,9 +1736,18 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for View<'_, Message>
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds();
 
+        if self.viewer.slides.is_some() {
+            return match cursor.position_in(bounds) {
+                _ if state.hidden => mouse::Interaction::Hidden,
+                Some(at) if self.viewer.link_at(at).is_some() => mouse::Interaction::Pointer,
+                _ => mouse::Interaction::Idle,
+            };
+        }
+
         match state.drag {
             Drag::Select { click: None } => return mouse::Interaction::Text,
             Drag::Scrollbar { .. } => return mouse::Interaction::Idle,
+            Drag::Pan { .. } => return mouse::Interaction::Grabbing,
             // A press that may yet be a click shows what is under it.
             Drag::Select { click: Some(_) } | Drag::None => {}
         }
@@ -1362,10 +1806,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for View<'_, Message>
                     Quad {
                         bounds: rect,
                         border: Border::default(),
-                        shadow: Shadow {
-                            color: self.palette.shadow,
-                            offset: Vector::new(0.0, 1.0),
-                            blur_radius: 10.0,
+                        shadow: if viewer.slides.is_some() {
+                            Shadow::default()
+                        } else {
+                            Shadow {
+                                color: self.palette.shadow,
+                                offset: Vector::new(0.0, 1.0),
+                                blur_radius: 10.0,
+                            }
                         },
                         snap: true,
                     },
@@ -1446,6 +1894,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for View<'_, Message>
                 }
             }
         });
+
+        // A slide is only the page.
+        if viewer.slides.is_some() {
+            return;
+        }
 
         // A second layer, so these paint above the page images.
         renderer.with_layer(bounds, |renderer| {
@@ -1538,6 +1991,10 @@ pub(crate) mod tests {
     }
 
     fn viewer_of(page: PageSize, pages: usize) -> Viewer {
+        viewer_with(vec![page; pages])
+    }
+
+    fn viewer_with(pages: Vec<PageSize>) -> Viewer {
         let mut viewer = Viewer::default();
 
         viewer.set_viewport(Size::new(800.0, 600.0));
@@ -1545,8 +2002,9 @@ pub(crate) mod tests {
             id: 1,
             path: PathBuf::new(),
             title: String::new(),
-            pages: vec![page; pages],
+            pages,
             outline: Vec::new(),
+            file: None,
         }));
         viewer
     }
@@ -1877,6 +2335,400 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn two_pages_share_a_row() {
+        let mut viewer = viewer(5);
+
+        viewer.set_two_up(true);
+
+        let [first, second, third, fifth] = [0, 1, 2, 4].map(|page| viewer.page_rect(page));
+
+        // Side by side, a gap apart, and both in view.
+        assert!((second.x - (first.x + first.width) - GAP).abs() <= 1.0);
+        assert_eq!(first.y, second.y);
+        assert!(first.x >= MARGIN - 1.0);
+        assert!(second.x + second.width <= 800.0 - MARGIN + 1.0);
+
+        // The next two are below them, and an odd last one in the middle.
+        assert!((third.y - (first.y + first.height) - GAP).abs() <= 1.0);
+        assert_eq!(third.x, first.x);
+        assert!((fifth.x + fifth.width / 2.0 - 400.0).abs() <= 1.0);
+
+        assert_eq!(viewer.visible_pages(), 0..4);
+
+        viewer.go_to_page(3);
+        assert_eq!(viewer.current_page(), 2);
+
+        viewer.go_to_end();
+        assert_eq!(viewer.current_page(), 4);
+        assert_eq!(viewer.visible_pages().end, 5);
+    }
+
+    #[test]
+    fn pages_of_a_row_may_differ_in_size() {
+        const WIDE: PageSize = PageSize {
+            width: 792.0,
+            height: 612.0,
+        };
+
+        let mut viewer = viewer_with(vec![LETTER, WIDE, WIDE, LETTER, LETTER]);
+
+        viewer.set_two_up(true);
+
+        // The widest row fits, and each is as tall as its tallest page.
+        for (left, right) in [(0, 1), (2, 3)] {
+            let (left, right) = (viewer.page_rect(left), viewer.page_rect(right));
+
+            assert_eq!(left.y, right.y);
+            assert!(left.x >= MARGIN - 1.0);
+            assert!(right.x + right.width <= 800.0 - MARGIN + 1.0);
+        }
+
+        let tallest = viewer.page_rect(0);
+
+        assert!((viewer.page_rect(2).y - (tallest.y + tallest.height) - GAP).abs() <= 1.0);
+    }
+
+    #[test]
+    fn the_page_beside_is_told_apart() {
+        let mut viewer = viewer(4);
+
+        viewer.set_two_up(true);
+
+        for page in 0..4 {
+            for (x, y) in [(5.0, 5.0), (300.0, 100.0), (600.0, 20.0)] {
+                let anchor = viewer
+                    .locate(on_screen(&viewer, page, x, y))
+                    .expect("there are pages");
+
+                assert_eq!(anchor.page, page);
+                assert!((anchor.x - x).abs() < 1.0 && (anchor.y - y).abs() < 1.0);
+            }
+        }
+
+        viewer.insert_text(1, linked());
+
+        assert!(
+            viewer
+                .link_at(on_screen(&viewer, 1, 120.0, 106.0))
+                .is_some()
+        );
+        assert!(
+            viewer
+                .link_at(on_screen(&viewer, 0, 120.0, 106.0))
+                .is_none()
+        );
+
+        // Zooming in on the page to the right stays on it.
+        let cursor = on_screen(&viewer, 1, 300.0, 100.0);
+
+        viewer.zoom_by(3.0, Some(cursor));
+
+        let after = viewer.locate(cursor).unwrap();
+
+        assert_eq!(after.page, 1);
+        assert!((after.x - 300.0).abs() < 1.0 && (after.y - 100.0).abs() < 1.0);
+
+        // And going to the one beside it brings that into view.
+        viewer.go_to_page(0);
+
+        let there = viewer.page_rect(0);
+
+        assert!(there.x < 800.0 && there.x + there.width > 0.0, "{there:?}");
+    }
+
+    #[test]
+    fn every_tile_of_two_pages_is_asked_for() {
+        for zoom in [0.25, 1.0, 4.0] {
+            let mut viewer = viewer(20);
+
+            viewer.set_two_up(true);
+            viewer.zoom_to(zoom, None);
+
+            for _ in 0..12 {
+                viewer.scroll_by(90.0, 310.0);
+                render_until_complete(&mut viewer);
+                assert!(viewer.is_complete());
+            }
+        }
+    }
+
+    #[test]
+    fn two_pages_that_do_not_fit_are_made_to() {
+        let mut viewer = viewer(4);
+
+        viewer.zoom_to(1.0, None);
+        viewer.set_two_up(true);
+        assert_eq!(viewer.fit(), Fit::Width);
+
+        // Small enough already, they are left as they are.
+        viewer.set_two_up(false);
+        viewer.zoom_to(0.25, None);
+        viewer.set_two_up(true);
+        assert_eq!((viewer.fit(), viewer.zoom()), (Fit::Manual, 0.25));
+    }
+
+    #[test]
+    fn a_place_is_gone_back_to() {
+        type Setup = fn(&mut Viewer);
+
+        let setups: [Setup; 6] = [
+            |_| {},
+            |viewer| viewer.go_to_page(7),
+            |viewer| viewer.go_to(3, Some(400.0)),
+            |viewer| {
+                viewer.zoom_to(2.5, None);
+                viewer.go_to(6, Some(123.0));
+            },
+            |viewer| {
+                viewer.set_fit(Fit::Page);
+                viewer.go_to_page(5);
+            },
+            |viewer| {
+                viewer.set_two_up(true);
+                viewer.go_to(4, Some(50.0));
+            },
+        ];
+
+        for (index, setup) in setups.into_iter().enumerate() {
+            let mut before = viewer(12);
+
+            setup(&mut before);
+
+            let place = before.place();
+            let json = serde_json::to_string(&place).unwrap();
+            let mut after = viewer(12);
+
+            after.restore(serde_json::from_str(&json).unwrap());
+
+            assert!((after.scroll_y - before.scroll_y).abs() < 0.5, "{index}");
+            assert!((after.scroll_x - before.scroll_x).abs() < 0.5, "{index}");
+            assert_eq!(after.zoom(), before.zoom(), "{index}");
+            assert_eq!(after.fit(), before.fit(), "{index}");
+            assert_eq!(after.is_two_up(), before.is_two_up(), "{index}");
+
+            // In a window of another size, it is still the same page.
+            let mut resized = viewer(12);
+
+            resized.set_viewport(Size::new(1300.0, 900.0));
+            resized.restore(place);
+
+            assert_eq!(resized.place().page, place.page, "{index}");
+            assert_eq!(resized.fit(), place.fit, "{index}");
+        }
+    }
+
+    #[test]
+    fn a_place_no_longer_there_is_made_do_without() {
+        let mut viewer = viewer(2);
+
+        viewer.restore(Place {
+            page: 40,
+            top: 1e9,
+            zoom: 1e9,
+            fit: Fit::Manual,
+            two_up: false,
+        });
+
+        assert_eq!(viewer.current_page(), 1);
+        assert_eq!(viewer.zoom(), MAX_ZOOM);
+
+        // Nor does a document without pages have any.
+        let mut empty = viewer_with(Vec::new());
+
+        empty.restore(viewer.place());
+        empty.set_two_up(true);
+        empty.start_slides(0);
+
+        assert_eq!(empty.slide(), None);
+        assert!(empty.wanted(0..0).tiles.is_empty());
+    }
+
+    #[test]
+    fn a_slide_fills_the_view() {
+        const WIDE: PageSize = PageSize {
+            width: 1600.0,
+            height: 400.0,
+        };
+
+        let mut viewer = viewer_with(vec![LETTER, WIDE, LETTER]);
+
+        viewer.start_slides(0);
+
+        let tall = viewer.page_rect(0);
+
+        assert!((tall.height - 600.0).abs() <= 1.0 && tall.y.abs() <= 1.0);
+        assert!((tall.x + tall.width / 2.0 - 400.0).abs() <= 1.0);
+
+        viewer.step_slide(1);
+
+        let wide = viewer.page_rect(1);
+
+        assert!((wide.width - 800.0).abs() <= 1.0 && wide.x.abs() <= 1.0);
+        assert!((wide.y + wide.height / 2.0 - 300.0).abs() <= 1.0);
+
+        assert_eq!(viewer.visible_pages(), 1..2);
+        assert_eq!(viewer.current_page(), 1);
+        assert!(viewer.scrollbar().is_none());
+
+        // It follows the view, which fills the screen a little later.
+        viewer.set_viewport(Size::new(1600.0, 900.0));
+        assert!((viewer.page_rect(1).width - 1600.0).abs() <= 1.0);
+
+        // Nothing moves it.
+        let at = viewer.page_rect(1);
+
+        viewer.scroll_by(50.0, 500.0);
+        viewer.zoom_by(2.0, None);
+        viewer.set_fit(Fit::Width);
+        assert_eq!(viewer.page_rect(1), at);
+
+        // There is nothing beyond the last, or before the first.
+        viewer.step_slide(5);
+        assert_eq!(viewer.slide(), Some(2));
+        viewer.step_slide(-5);
+        assert_eq!(viewer.slide(), Some(0));
+    }
+
+    #[test]
+    fn the_slides_either_side_are_ready() {
+        const WIDE: PageSize = PageSize {
+            width: 1600.0,
+            height: 400.0,
+        };
+
+        let mut viewer = viewer_with(vec![LETTER, WIDE, LETTER, WIDE]);
+
+        viewer.start_slides(1);
+
+        // The one shown comes first, then the next, then the last.
+        let mut pages: Vec<u32> = viewer
+            .wanted(0..0)
+            .tiles
+            .iter()
+            .map(|key| key.page)
+            .collect();
+
+        pages.dedup();
+        assert_eq!(pages, [1, 2, 0]);
+
+        render_until_complete(&mut viewer);
+
+        for step in [1, -1, -1, 1] {
+            viewer.step_slide(step);
+            viewer.wanted(0..0);
+            assert!(viewer.is_complete(), "{:?}", viewer.slide());
+            render_until_complete(&mut viewer);
+        }
+    }
+
+    #[test]
+    fn slides_end_where_they_got_to() {
+        let mut viewer = viewer(10);
+
+        viewer.zoom_to(3.0, None);
+        viewer.go_to(4, Some(200.0));
+        viewer.scroll_by(60.0, 0.0);
+
+        let (x, y, place) = (viewer.scroll_x, viewer.scroll_y, viewer.place());
+
+        // Back on the page it started from, nothing has changed.
+        viewer.start_slides(viewer.current_page());
+        assert_eq!(viewer.place(), place);
+
+        viewer.step_slide(1);
+        viewer.step_slide(-1);
+        viewer.end_slides();
+
+        assert_eq!(viewer.slide(), None);
+        assert!((viewer.scroll_x - x).abs() < 0.5);
+        assert!((viewer.scroll_y - y).abs() < 0.5);
+        assert_eq!((viewer.zoom(), viewer.fit()), (3.0, Fit::Manual));
+
+        // Elsewhere, it is the top of the page.
+        viewer.start_slides(0);
+        viewer.step_slide(7);
+        assert_eq!(viewer.place().page, 7);
+        viewer.end_slides();
+
+        assert_eq!(viewer.current_page(), 7);
+        assert!((viewer.page_rect(7).y - LEAD).abs() <= 1.0);
+        assert_eq!(viewer.zoom(), 3.0);
+    }
+
+    #[test]
+    fn the_middle_button_moves_the_pages() {
+        let viewer = viewer(10);
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(800.0, 600.0),
+            view(&viewer, Palette::DARK, |interaction| interaction),
+        );
+        let move_to = |x, y| {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(x, y),
+            })
+        };
+        let press = |button| Event::Mouse(mouse::Event::ButtonPressed(button));
+        let release = |button| Event::Mouse(mouse::Event::ButtonReleased(button));
+
+        ui.point_at(Point::new(300.0, 200.0));
+        ui.simulate([
+            press(Button::Middle),
+            move_to(310.0, 170.0),
+            // The left button neither selects nor lets go meanwhile.
+            press(Button::Left),
+            release(Button::Left),
+            move_to(305.0, 190.0),
+            release(Button::Middle),
+            move_to(0.0, 0.0),
+            // Going to another window lets go too.
+            press(Button::Middle),
+            Event::Window(window::Event::Unfocused),
+            move_to(50.0, 50.0),
+        ]);
+
+        assert_eq!(
+            ui.into_messages().collect::<Vec<_>>(),
+            [
+                Interaction::Scrolled {
+                    dx: -10.0,
+                    dy: 30.0
+                },
+                Interaction::Scrolled { dx: 5.0, dy: -20.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wheel_turns_slides() {
+        let mut viewer = viewer(10);
+
+        viewer.start_slides(0);
+
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            Size::new(800.0, 600.0),
+            view(&viewer, Palette::DARK, |interaction| interaction),
+        );
+
+        ui.point_at(Point::new(300.0, 200.0));
+        ui.simulate([
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            }),
+            Event::Mouse(mouse::Event::ButtonPressed(Button::Middle)),
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(0.0, 0.0),
+            }),
+        ]);
+
+        assert_eq!(
+            ui.into_messages().collect::<Vec<_>>(),
+            [Interaction::Turned { notches: 1.0 }]
+        );
+    }
+
+    #[test]
     fn widget_tells_a_click_from_a_drag() {
         let viewer = viewer(10);
         let interactions = |events: &[Event]| -> Vec<Interaction> {
@@ -1998,7 +2850,7 @@ pub(crate) mod tests {
                 Interaction::Released,
                 Interaction::Scrolled {
                     dx: 0.0,
-                    dy: WHEEL_LINE,
+                    dy: wheel::notch(600.0),
                 },
             ]
         );
