@@ -306,6 +306,9 @@ impl Engine {
         self.with_queue(|queue| queue.search = Some(SearchRequest { id, query, from }));
     }
 
+    /// Writes the document to `dest` as Markdown; answers with
+    /// [`Event::Exported`]. Fails if `dest` is the document itself, under
+    /// this name or another.
     pub fn export_markdown(&self, dest: PathBuf) {
         self.with_queue(|queue| queue.jobs.push_back(Job::Export { dest }));
     }
@@ -321,6 +324,7 @@ pub(crate) mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::time::Duration;
 
+    use super::worker::OVERWRITES_SOURCE;
     use super::*;
 
     pub(crate) struct Fixture {
@@ -371,12 +375,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn open_fixture() -> Fixture {
+        open_path(fixture_path())
+    }
+
+    fn open_path(path: PathBuf) -> Fixture {
         let (sender, events) = mpsc::channel();
         let engine = Engine::spawn(move |event| {
             let _ = sender.send(event);
         });
 
-        engine.open(fixture_path(), None);
+        engine.open(path, None);
 
         let mut fixture = Fixture {
             engine,
@@ -915,6 +923,88 @@ pub(crate) mod tests {
              | `-p` | Show the patch introduced with each commit. |\n\
              | `--stat` | Show statistics. |\n"
         );
+    }
+
+    #[test]
+    fn export_leaves_the_open_document_alone() {
+        // A copy of its own: the other tests share the fixture, and would
+        // lose it if this one failed.
+        let dir = std::env::temp_dir().join(format!("folio-overwrite-{}", std::process::id()));
+        let source = dir.join("source.pdf");
+        let original = include_bytes!("../../tests/fixtures/sample.pdf");
+
+        std::fs::create_dir_all(dir.join("nested")).expect("create directory");
+        std::fs::write(&source, original).expect("write source");
+
+        let roundabout = dir.join("nested").join("..").join("source.pdf");
+
+        let hard_link = dir.join("hard-link.md");
+
+        std::fs::hard_link(&source, &hard_link).expect("create hard link");
+
+        let mut names = vec![source.clone(), roundabout, hard_link];
+
+        // Windows asks for privileges to create a symbolic link, but does
+        // not tell names apart by case.
+        if cfg!(windows) {
+            names.push(dir.join("SOURCE.PDF"));
+        }
+
+        #[cfg(unix)]
+        {
+            let symlink = dir.join("symlink.md");
+
+            std::os::unix::fs::symlink(&source, &symlink).expect("create symlink");
+            names.push(symlink);
+        }
+
+        let fixture = open_path(source.clone());
+
+        for dest in names {
+            fixture.engine.export_markdown(dest.clone());
+
+            let refused = loop {
+                match fixture
+                    .events
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("engine answered in time")
+                {
+                    Event::JobFailed { kind, error } => break Some((kind, error)),
+                    Event::Exported(_) => break None,
+                    _ => {}
+                }
+            };
+
+            assert_eq!(
+                refused,
+                Some((JobKind::Export, OVERWRITES_SOURCE.to_owned())),
+                "{}",
+                dest.display()
+            );
+            assert!(
+                std::fs::read(&source).expect("read source") == original,
+                "{} was written to",
+                dest.display()
+            );
+        }
+
+        // Any other file may be replaced, and a refusal does not get in the
+        // way of the next export.
+        let dest = dir.join("notes.md");
+
+        std::fs::write(&dest, "old").expect("write old export");
+        fixture.engine.export_markdown(dest.clone());
+        fixture.wait(|event| match event {
+            Event::Exported(_) => Some(()),
+            _ => None,
+        });
+
+        let written = std::fs::read_to_string(&dest).expect("export exists");
+
+        assert!(written.starts_with("# Sample Document"), "{written}");
+
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

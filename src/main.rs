@@ -4,6 +4,7 @@
 mod app;
 mod bench;
 mod engine;
+mod file_id;
 mod graphics;
 mod trace;
 mod ui;

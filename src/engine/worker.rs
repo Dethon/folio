@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pdfium_render::prelude::*;
 
+use crate::file_id::same_file;
 use crate::trace;
 
 use super::table::Rule;
@@ -30,6 +31,10 @@ const RECYCLE_AFTER: u32 = 96;
 /// Pages a search may rule out, from what it remembers of their text, before
 /// it looks at the queue again.
 const SEARCH_STRIDE: u32 = 256;
+
+/// Why an export onto the open document itself is refused.
+pub(super) const OVERWRITES_SOURCE: &str =
+    "That would overwrite the PDF itself. Choose another file.";
 
 /// PDFium keeps state that every document in the process shares, and is not
 /// thread safe. The bindings promise to serialise calls to it, but their lock
@@ -665,6 +670,13 @@ impl<'p> Session<'_, 'p> {
         let page_count = self.info.pages.len() as u32;
 
         self.job = Some(match job {
+            Job::Export { dest } if same_file(&dest, &self.info.path) => {
+                (self.emit)(Event::JobFailed {
+                    kind: JobKind::Export,
+                    error: OVERWRITES_SOURCE.into(),
+                });
+                return;
+            }
             Job::Export { dest } => Active::Export {
                 dest,
                 page: 0,
