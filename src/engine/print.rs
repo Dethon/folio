@@ -472,6 +472,7 @@ mod tests {
                 2
             ],
             outline: Vec::new(),
+            file: None,
         };
 
         // PDFium must be initialised before the session borrows it.

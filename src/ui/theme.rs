@@ -3,7 +3,7 @@
 //! Every surface draws from the [`Palette`] tokens below, so the two themes
 //! differ only in these values.
 
-use iced::widget::{button, container, scrollable, text_input};
+use iced::widget::{button, container, scrollable, text_input, toggler};
 use iced::{Background, Border, Color, Shadow, Vector, border};
 
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
@@ -136,6 +136,14 @@ pub fn canvas(palette: Palette) -> container::Style {
     }
 }
 
+/// Behind a slide, whatever the theme.
+pub fn blackout() -> container::Style {
+    container::Style {
+        background: Some(Color::BLACK.into()),
+        ..container::Style::default()
+    }
+}
+
 /// A one pixel rule.
 pub fn rule(palette: Palette) -> container::Style {
     container::Style {
@@ -190,14 +198,63 @@ pub fn primary_button(palette: Palette, status: button::Status) -> button::Style
     let background = match status {
         button::Status::Hovered => iced::theme::palette::mix(palette.accent, palette.text, 0.12),
         button::Status::Pressed => iced::theme::palette::mix(palette.accent, palette.canvas, 0.15),
-        _ => palette.accent,
+        button::Status::Disabled => palette.hover,
+        button::Status::Active => palette.accent,
     };
 
     button::Style {
         background: Some(background.into()),
-        text_color: palette.on_accent,
+        text_color: if status == button::Status::Disabled {
+            palette.faint
+        } else {
+            palette.on_accent
+        },
         border: border::rounded(RADIUS),
         ..button::Style::default()
+    }
+}
+
+/// A button that is always seen to be one, next to a primary one or text.
+pub fn quiet_button(palette: Palette, status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(
+            match status {
+                button::Status::Hovered | button::Status::Pressed => palette.pressed,
+                _ => palette.hover,
+            }
+            .into(),
+        ),
+        ..ghost_button(palette, status, false)
+    }
+}
+
+pub fn switch(palette: Palette, status: toggler::Status) -> toggler::Style {
+    let (on, hovered) = match status {
+        toggler::Status::Active { is_toggled } => (is_toggled, false),
+        toggler::Status::Hovered { is_toggled } => (is_toggled, true),
+        toggler::Status::Disabled { is_toggled } => (is_toggled, false),
+    };
+
+    toggler::Style {
+        background: match (on, hovered) {
+            (true, _) => palette.accent,
+            (false, true) => palette.muted,
+            (false, false) => palette.faint,
+        }
+        .into(),
+        background_border_width: 0.0,
+        background_border_color: Color::TRANSPARENT,
+        foreground: if on {
+            palette.on_accent
+        } else {
+            palette.raised
+        }
+        .into(),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: Some(palette.text),
+        border_radius: None,
+        padding_ratio: 0.15,
     }
 }
 

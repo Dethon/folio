@@ -1,9 +1,11 @@
 //! View composition: toolbar, sidebar, page view and transient overlays.
 
 pub mod icon;
+mod settings;
 pub mod sidebar;
 pub mod theme;
 pub mod viewer;
+mod wheel;
 
 use std::time::Duration;
 
@@ -11,8 +13,8 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::{Tree, Widget};
 use iced::widget::{
-    button, column, container, mouse_area, progress_bar, row, space, stack, text, text_input,
-    tooltip,
+    button, column, container, mouse_area, progress_bar, responsive, row, space, stack, text,
+    text_input, tooltip,
 };
 use iced::{Center, Element, Fill, Font, Length, Padding, Rectangle, Size, border, font, mouse};
 
@@ -79,6 +81,10 @@ pub fn page_view_size(window: Size, sidebar: bool) -> Size {
 }
 
 pub fn view(app: &App) -> Element<'_, Message> {
+    if app.viewer.slide().is_some() {
+        return slide(app);
+    }
+
     let palette = app.palette;
 
     let content: Element<'_, Message> = if app.viewer.document().is_some() {
@@ -98,26 +104,38 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let mut main = stack![main];
 
-    if app.find.open && app.viewer.document().is_some() {
+    let find = (app.find.open && app.viewer.document().is_some()).then(|| find_bar(app));
+    let settings = app.settings_open.then(|| settings::panel(app));
+
+    if find.is_some() || settings.is_some() {
         main = main.push(
-            container(find_bar(app))
-                .width(Fill)
-                .height(Fill)
-                .align_right(Fill)
-                // Clear of the page view's scrollbar.
-                .padding(Padding::new(12.0).right(22.0)),
+            container(
+                column![]
+                    .push(find)
+                    .push(settings)
+                    .spacing(8)
+                    .align_x(iced::Right),
+            )
+            .width(Fill)
+            .height(Fill)
+            .align_right(Fill)
+            // Clear of the page view's scrollbar.
+            .padding(Padding::new(12.0).right(22.0)),
         );
     }
 
-    if let Some(toast) = &app.toast {
-        main = main.push(
-            container(toast_view(palette, toast))
-                .width(Fill)
-                .height(Fill)
+    let toast = app.toast.as_ref().map(|toast| toast_view(palette, toast));
+    let update = settings::announcement(app);
+
+    if toast.is_some() || update.is_some() {
+        main = main.push(at_bottom(
+            column![]
+                .push(toast)
+                .push(update)
+                .spacing(8)
                 .align_x(Center)
-                .align_bottom(Fill)
-                .padding(24),
-        );
+                .into(),
+        ));
     }
 
     let main: Element<'_, Message> = main.into();
@@ -131,8 +149,35 @@ pub fn view(app: &App) -> Element<'_, Message> {
     column![toolbar(app), horizontal_rule(palette), body].into()
 }
 
-/// The rule under the toolbar. It is in every frame, whatever else is
-/// showing, which makes it the place to mark the start of one.
+/// The whole window while slides are shown: one of them, and whatever there
+/// is to report.
+fn slide(app: &App) -> Element<'_, Message> {
+    let page = viewer::view(&app.viewer, app.palette, Message::Viewer);
+    let toast = app
+        .toast
+        .as_ref()
+        .map(|toast| at_bottom(toast_view(app.palette, toast)));
+
+    container(stack![page, Element::new(FrameMark)].push(toast))
+        .width(Fill)
+        .height(Fill)
+        .style(|_| theme::blackout())
+        .into()
+}
+
+fn at_bottom(content: Element<'_, Message>) -> Element<'_, Message> {
+    container(content)
+        .width(Fill)
+        .height(Fill)
+        .align_x(Center)
+        .align_bottom(Fill)
+        .padding(24)
+        .into()
+}
+
+/// The rule under the toolbar. It is in every frame but those of slides,
+/// whatever else is showing, which makes it the place to mark the start of
+/// one.
 fn horizontal_rule<'a>(palette: Palette) -> Element<'a, Message> {
     container(Element::new(FrameMark))
         .style(move |_| theme::rule(palette))
@@ -212,7 +257,23 @@ fn tool<'a>(
     .into()
 }
 
+/// The width below which the toolbar has no room to spare for keeping its
+/// middle in the middle.
+const ROOMY: f32 = 780.0;
+
 fn toolbar(app: &App) -> Element<'_, Message> {
+    let palette = app.palette;
+
+    container(responsive(move |size| {
+        toolbar_content(app, size.width >= ROOMY)
+    }))
+    .padding([0, 8])
+    .height(theme::TOOLBAR_HEIGHT)
+    .style(move |_| theme::surface(palette))
+    .into()
+}
+
+fn toolbar_content(app: &App, roomy: bool) -> Element<'_, Message> {
     let palette = app.palette;
     let doc = app.viewer.document();
     let when_open = |message: Message| doc.is_some().then_some(message);
@@ -327,6 +388,13 @@ fn toolbar(app: &App) -> Element<'_, Message> {
             when_open(Message::Fit(Fit::Page)),
             doc.is_some() && app.viewer.fit() == Fit::Page,
         ),
+        tool(
+            palette,
+            Icon::TwoUp,
+            "Two pages  Ctrl+3",
+            when_open(Message::ToggleTwoUp),
+            app.viewer.is_two_up(),
+        ),
     ]
     .spacing(2)
     .align_y(Center);
@@ -358,6 +426,13 @@ fn toolbar(app: &App) -> Element<'_, Message> {
                 when_open(Message::Print),
                 false
             ),
+            tool(
+                palette,
+                Icon::Slides,
+                "Present  F5",
+                when_open(Message::StartSlides),
+                false
+            ),
             space().width(4),
             tool(
                 palette,
@@ -374,18 +449,29 @@ fn toolbar(app: &App) -> Element<'_, Message> {
                 Some(Message::ToggleTheme),
                 false,
             ),
+            tool(
+                palette,
+                Icon::Settings,
+                "Settings  Ctrl+,",
+                Some(Message::ToggleSettings),
+                app.settings_open,
+            ),
         ]
         .spacing(2)
         .align_y(Center),
-    )
-    .width(Fill)
-    .align_right(Fill);
+    );
 
-    container(row![left, centre, right].spacing(12).align_y(Center))
-        .padding([0, 8])
-        .height(theme::TOOLBAR_HEIGHT)
+    // As wide as what is on the left, or else no wider than it has to be.
+    let right = if roomy {
+        right.align_right(Fill)
+    } else {
+        right
+    };
+
+    row![left, centre, right]
+        .spacing(12)
+        .height(Fill)
         .align_y(Center)
-        .style(move |_| theme::surface(palette))
         .into()
 }
 
@@ -554,6 +640,7 @@ mod tests {
                     3
                 ],
                 outline: Vec::new(),
+                file: None,
             }));
 
             let mut ui =

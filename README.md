@@ -1,16 +1,26 @@
 # Folio
 
-A fast, minimal PDF reader for Windows, written in Rust. It reads, searches,
-copies text, prints, and exports to Markdown — and nothing else.
+A fast, minimal PDF reader for Windows, written in Rust. It reads, presents,
+searches, copies text, prints, and exports to Markdown — and never changes a
+PDF.
 
 Rendering is [PDFium](https://pdfium.googlesource.com/pdfium/) (the engine in
 Chrome); the interface is [Iced](https://iced.rs) on the GPU.
 
 ## What it does
 
-- **Reading.** Continuous scroll, zoom from 10 % to 800 %, fit width / fit
-  page, outline and page-thumbnail sidebar, light and dark themes, drag and
-  drop to open.
+- **Reading.** Continuous scroll, one page across or two, zoom from 10 % to
+  800 %, fit width / fit page, outline and page-thumbnail sidebar, light and
+  dark themes, drag and drop to open. The wheel scrolls as far as Windows is
+  set to; hold the middle button to move the pages by hand.
+- **Picking up where you left off.** A document opens at the place, zoom and
+  layout it was closed at. This is kept for the last 100 documents, with their
+  paths, in `%LOCALAPPDATA%\Folio` and nowhere else; the settings turn it off
+  and clear it. Opening a file that a Folio window already shows brings that
+  window forward.
+- **Presenting.** F5 shows the document a page at a time over the whole
+  screen, with the pages either side rendered ahead. Click, turn the wheel or
+  use the keys to move; links work, and Esc goes back to reading.
 - **Searching.** Ctrl+F finds as you type, starting from where you are, and
   highlights every match. Case and accents are ignored, a phrase is found
   across a line break, and so is a word hyphenated over two lines.
@@ -29,6 +39,13 @@ Chrome); the interface is [Iced](https://iced.rs) on the GPU.
   numbers are dropped. Also available without the window:
   `folio --export-markdown in.pdf out.md`.
 
+- **Updates.** Once a day at most, shortly after it starts, Folio asks GitHub
+  whether there is a new release. If its installer put it there, Folio
+  downloads the new one, checks it against the SHA-256 GitHub has for it, and
+  installs it when you choose *Restart to update*, then reopens your document.
+  Any other copy links to the release page. The settings turn this off. It is
+  the only thing Folio itself uses the network for.
+
 `folio --help` lists the command-line options.
 
 ## Installing
@@ -42,6 +59,9 @@ Uninstall from Settings › Apps › Installed apps.
 The installer is not code-signed, so Windows SmartScreen will warn on first
 run: choose *More info*, then *Run anyway*. `Folio-<version>-setup.exe /S`
 installs silently.
+
+Folio updates itself from then on; see *Updates* above. Versions up to 0.3.4
+do not, so those need the new installer run by hand once.
 
 There is also a portable folder, `folio-windows-x64`, that runs from anywhere.
 
@@ -58,6 +78,12 @@ There is also a portable folder, `folio-windows-x64`, that runs from anywhere.
 | Copy / Select all / Clear selection | Ctrl+C / Ctrl+A / Esc |
 | Zoom in / out / actual size | Ctrl++ / Ctrl+− / Ctrl+0, or Ctrl+wheel |
 | Fit width / fit page | Ctrl+1 / Ctrl+2 |
+| Two pages across | Ctrl+3 |
+| Present from the first / current page | F5 / Shift+F5 |
+| While presenting: next | →, ↓, PgDn, Space, Enter, click |
+| While presenting: previous | ←, ↑, PgUp, Shift+Space, Backspace |
+| While presenting: stop | Esc or F5 |
+| Settings | Ctrl+, |
 | Toggle sidebar | Ctrl+B |
 | Scroll | wheel, arrows, PgUp / PgDn, Space, Home / End |
 
@@ -99,6 +125,12 @@ resource file itself, so the cross-build needs no resource compiler.
 
 However it is shipped, `folio.exe` and `pdfium.dll` must stay together.
 
+Installed copies update themselves from the latest GitHub release. For them to
+find it, its tag has to be `v<version>`, and the installer attached under the
+name the script gives it. GitHub works out the checksum on upload.
+`cargo test -- --ignored` downloads and verifies the latest release the same
+way.
+
 ## How it stays fast
 
 - **One engine thread.** PDFium is not thread safe, so a single worker owns it
@@ -136,8 +168,9 @@ However it is shipped, `folio.exe` and `pdfium.dll` must stay together.
   that on the UI thread, and nothing is drawn for them. On the book below
   that is a few hundredths of a millisecond a page; a page of several hundred
   links costs PDFium a few milliseconds to parse, once.
-- **Idle means idle.** There are no timers or animation loops; nothing runs
-  until there is input.
+- **Idle means idle.** There are no recurring timers or animation loops. Once
+  the look for a new version is over, ten seconds in, nothing runs until there
+  is input.
 - **One graphics backend.** On Windows the renderer is pinned to Direct3D 12
   instead of probing Vulkan and OpenGL as well, which saves start-up time and
   about 80 MB. Set `WGPU_BACKEND` to override; `gl` in particular is worth
@@ -160,7 +193,7 @@ Measured on Windows 11 (Ryzen 9 9950X3D, RTX 4090, 240 Hz display) with a
 | Memory of the engine alone, after searching the whole book | 18 MB |
 | Threads | 23 |
 | CPU while idle | 0 |
-| `folio.exe` | 10 MB |
+| `folio.exe` | 11 MB |
 
 The graphics driver is what the two headline numbers are made of, and it is
 the one part that differs from machine to machine: an empty window is 98 MB

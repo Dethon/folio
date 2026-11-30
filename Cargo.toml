@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.3.4"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.92"
 description = "A fast, minimal PDF reader"
@@ -29,14 +29,24 @@ log = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Icons only: none of them contains text, so no font support.
 resvg = { version = "0.45", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+# For updates. Windows brings its own TLS, so the cross-build needs no C
+# toolchain and the program no certificates.
+[target.'cfg(not(windows))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "win-system-proxy"] }
 libloading = "0.8"
 memmap2 = "0.9"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Console",

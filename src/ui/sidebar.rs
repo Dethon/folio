@@ -190,7 +190,12 @@ impl State {
 
         // Centre it, as far as the list allows.
         self.offset = (top - (self.height - PAGE_ROW) / 2.0).max(0.0);
+        self.restore_scroll()
+    }
 
+    /// Scrolls the list to `offset`: also when it comes back into sight, as
+    /// it starts again from the top.
+    pub fn restore_scroll(&self) -> Task<Message> {
         iced::widget::operation::scroll_to(
             self.tab.scroll_id(),
             scrollable::AbsoluteOffset {

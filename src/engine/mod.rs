@@ -17,6 +17,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::file_id::FileId;
+
 pub use text::{Anchor, Granularity, Link, PageText, Rect, Target};
 
 /// Edge length of a render tile in device pixels.
@@ -93,6 +95,8 @@ pub struct DocInfo {
     pub title: String,
     pub pages: Vec<PageSize>,
     pub outline: Vec<OutlineItem>,
+    /// Which file it is, if that can be told.
+    pub file: Option<FileId>,
 }
 
 /// One occurrence of a search query.
@@ -265,16 +269,11 @@ impl Engine {
         self.shared.wake.notify_one();
     }
 
-    /// Opens a document, replacing the current one and cancelling its work.
-    /// With a `plan`, rendering starts before [`Event::Opened`] is answered.
+    /// Opens a document, replacing the current one and cancelling its work;
+    /// if it cannot be opened, the current one carries on as it was. With a
+    /// `plan`, rendering starts before [`Event::Opened`] is answered.
     pub fn open(&self, path: PathBuf, plan: Option<Plan>) {
-        self.with_queue(|queue| {
-            queue.open = Some(Open { path, plan });
-            queue.wanted = Wanted::default();
-            queue.copy = None;
-            queue.search = None;
-            queue.jobs.clear();
-        });
+        self.with_queue(|queue| queue.open = Some(Open { path, plan }));
     }
 
     /// Replaces the set of content the UI is missing from document `doc`.
@@ -306,6 +305,9 @@ impl Engine {
         self.with_queue(|queue| queue.search = Some(SearchRequest { id, query, from }));
     }
 
+    /// Writes the document to `dest` as Markdown; answers with
+    /// [`Event::Exported`]. Fails if `dest` is the document itself, under
+    /// this name or another.
     pub fn export_markdown(&self, dest: PathBuf) {
         self.with_queue(|queue| queue.jobs.push_back(Job::Export { dest }));
     }
@@ -321,6 +323,7 @@ pub(crate) mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::time::Duration;
 
+    use super::worker::OVERWRITES_SOURCE;
     use super::*;
 
     pub(crate) struct Fixture {
@@ -371,12 +374,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn open_fixture() -> Fixture {
+        open_path(fixture_path())
+    }
+
+    fn open_path(path: PathBuf) -> Fixture {
         let (sender, events) = mpsc::channel();
         let engine = Engine::spawn(move |event| {
             let _ = sender.send(event);
         });
 
-        engine.open(fixture_path(), None);
+        engine.open(path, None);
 
         let mut fixture = Fixture {
             engine,
@@ -387,6 +394,7 @@ pub(crate) mod tests {
                 title: String::new(),
                 pages: Vec::new(),
                 outline: Vec::new(),
+                file: None,
             }),
         };
 
@@ -915,6 +923,155 @@ pub(crate) mod tests {
              | `-p` | Show the patch introduced with each commit. |\n\
              | `--stat` | Show statistics. |\n"
         );
+    }
+
+    #[test]
+    fn export_leaves_the_open_document_alone() {
+        // A copy of its own: the other tests share the fixture, and would
+        // lose it if this one failed.
+        let dir = std::env::temp_dir().join(format!("folio-overwrite-{}", std::process::id()));
+        let source = dir.join("source.pdf");
+        let original = include_bytes!("../../tests/fixtures/sample.pdf");
+
+        std::fs::create_dir_all(dir.join("nested")).expect("create directory");
+        std::fs::write(&source, original).expect("write source");
+
+        let roundabout = dir.join("nested").join("..").join("source.pdf");
+
+        let hard_link = dir.join("hard-link.md");
+
+        std::fs::hard_link(&source, &hard_link).expect("create hard link");
+
+        let mut names = vec![source.clone(), roundabout, hard_link];
+
+        // Windows asks for privileges to create a symbolic link, but does
+        // not tell names apart by case.
+        if cfg!(windows) {
+            names.push(dir.join("SOURCE.PDF"));
+        }
+
+        #[cfg(unix)]
+        {
+            let symlink = dir.join("symlink.md");
+
+            std::os::unix::fs::symlink(&source, &symlink).expect("create symlink");
+            names.push(symlink);
+        }
+
+        let fixture = open_path(source.clone());
+
+        for dest in names {
+            fixture.engine.export_markdown(dest.clone());
+
+            let refused = loop {
+                match fixture
+                    .events
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("engine answered in time")
+                {
+                    Event::JobFailed { kind, error } => break Some((kind, error)),
+                    Event::Exported(_) => break None,
+                    _ => {}
+                }
+            };
+
+            assert_eq!(
+                refused,
+                Some((JobKind::Export, OVERWRITES_SOURCE.to_owned())),
+                "{}",
+                dest.display()
+            );
+            assert!(
+                std::fs::read(&source).expect("read source") == original,
+                "{} was written to",
+                dest.display()
+            );
+        }
+
+        // Any other file may be replaced, and a refusal does not get in the
+        // way of the next export.
+        let dest = dir.join("notes.md");
+
+        std::fs::write(&dest, "old").expect("write old export");
+        fixture.engine.export_markdown(dest.clone());
+        fixture.wait(|event| match event {
+            Event::Exported(_) => Some(()),
+            _ => None,
+        });
+
+        let written = std::fs::read_to_string(&dest).expect("export exists");
+
+        assert!(written.starts_with("# Sample Document"), "{written}");
+
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_open_leaves_the_open_document_working() {
+        let fixture = open_fixture();
+        let dest = std::env::temp_dir().join(format!("folio-kept-{}.md", std::process::id()));
+
+        // Work asked for just before has to survive as well, whether or not
+        // it was begun.
+        fixture.engine.export_markdown(dest.clone());
+        fixture.engine.search(7, "paragraph".into(), 0);
+        fixture.engine.open(PathBuf::from("no-such-file.pdf"), None);
+
+        let (mut failed, mut exported, mut searched) = (false, false, false);
+
+        while !(failed && exported && searched) {
+            match fixture
+                .events
+                .recv_timeout(Duration::from_secs(20))
+                .expect("engine answered in time")
+            {
+                Event::OpenFailed { .. } => failed = true,
+                Event::Exported(_) => exported = true,
+                Event::SearchDone { search: 7, .. } => searched = true,
+                _ => {}
+            }
+        }
+
+        let _ = std::fs::remove_file(dest);
+
+        fixture.want(Wanted {
+            texts: vec![1],
+            ..Wanted::default()
+        });
+
+        let page = fixture.wait(|event| match event {
+            Event::Text { page, .. } => Some(page),
+            _ => None,
+        });
+
+        assert_eq!(page, 1);
+    }
+
+    #[test]
+    fn opening_another_document_drops_the_work_on_the_first() {
+        let fixture = open_fixture();
+        let first = fixture.doc.id;
+
+        fixture.engine.search(7, "paragraph".into(), 0);
+        fixture.engine.open(fixture_path(), None);
+
+        let second = fixture.wait(|event| match event {
+            Event::Opened(doc) => Some(doc.id),
+            _ => None,
+        });
+
+        assert_ne!(first, second);
+
+        // Only the search asked for since answers.
+        fixture.engine.search(8, "paragraph".into(), 0);
+
+        let done = fixture.wait(|event| match event {
+            Event::SearchDone { search, .. } => Some(search),
+            _ => None,
+        });
+
+        assert_eq!(done, 8);
     }
 
     #[test]

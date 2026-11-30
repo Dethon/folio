@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use pdfium_render::prelude::*;
 
+use crate::file_id::{file_id, same_file};
 use crate::trace;
 
 use super::table::Rule;
@@ -31,6 +32,10 @@ const RECYCLE_AFTER: u32 = 96;
 /// it looks at the queue again.
 const SEARCH_STRIDE: u32 = 256;
 
+/// Why an export onto the open document itself is refused.
+pub(super) const OVERWRITES_SOURCE: &str =
+    "That would overwrite the PDF itself. Choose another file.";
+
 /// PDFium keeps state that every document in the process shares, and is not
 /// thread safe. The bindings promise to serialise calls to it, but their lock
 /// leaves out a good third of its functions, rendering among them; nor could
@@ -55,40 +60,43 @@ pub(crate) fn run(shared: Arc<Shared>, emit: Emit) {
         pdfium()
     };
     let mut next_id = 1u64;
+    let mut session: Option<Session<'_, '_>> = None;
 
     trace::mark("engine: pdfium bound");
 
     loop {
-        let Some(Open { path, plan }) = next_open(&shared) else {
-            return;
+        let open = match session.as_mut() {
+            Some(session) => session.serve(),
+            None => next_open(&shared),
         };
 
-        let pdfium = match pdfium {
-            Ok(pdfium) => pdfium,
-            Err(error) => {
-                emit(Event::OpenFailed {
-                    path,
-                    error: error.clone(),
-                });
-                continue;
+        let Some(Open { path, plan }) = open else {
+            break;
+        };
+
+        // The document open so far stays open, along with the work under way
+        // on it, until this one has proved good: if it does not, that is
+        // still the document being read.
+        let opened = match pdfium {
+            Ok(pdfium) => {
+                let _exclusive = exclusive();
+
+                pdfium
+                    .load_pdf_from_file(&path, None)
+                    .map(|document| {
+                        let info = Arc::new(describe(&document, next_id, &path));
+
+                        (pdfium, info, document)
+                    })
+                    .map_err(|error| describe_open_error(&error))
             }
+            Err(error) => Err(error.clone()),
         };
 
-        let opened = {
-            let _exclusive = exclusive();
-
-            pdfium
-                .load_pdf_from_file(&path, None)
-                .map(|document| (Arc::new(describe(&document, next_id, &path)), document))
-        };
-
-        let (info, document) = match opened {
+        let (pdfium, info, document) = match opened {
             Ok(opened) => opened,
             Err(error) => {
-                emit(Event::OpenFailed {
-                    path,
-                    error: describe_open_error(&error),
-                });
+                emit(Event::OpenFailed { path, error });
                 continue;
             }
         };
@@ -97,12 +105,17 @@ pub(crate) fn run(shared: Arc<Shared>, emit: Emit) {
 
         trace::mark("engine: document described");
 
-        // Start on what the UI is expected to ask for, unless it has moved
-        // on to another document already.
-        if let Some(plan) = plan {
-            let wanted = plan(&info);
+        let wanted = plan.map(|plan| plan(&info));
 
-            if let Ok(mut queue) = shared.queue.lock()
+        if let Ok(mut queue) = shared.queue.lock() {
+            // All of this was asked of the document being replaced.
+            queue.copy = None;
+            queue.search = None;
+            queue.jobs.clear();
+
+            // Start on what the UI is expected to ask for, unless it has
+            // moved on to another document already.
+            if let Some(wanted) = wanted
                 && queue.open.is_none()
             {
                 queue.doc = info.id;
@@ -110,9 +123,11 @@ pub(crate) fn run(shared: Arc<Shared>, emit: Emit) {
             }
         }
 
+        close(&mut session);
+
         emit(Event::Opened(info.clone()));
 
-        let mut session = Session {
+        session = Some(Session {
             pdfium,
             pages: VecDeque::new(),
             document,
@@ -127,20 +142,18 @@ pub(crate) fn run(shared: Arc<Shared>, emit: Emit) {
             copy: None,
             search: None,
             job: None,
-        };
+        });
+    }
 
-        let exit = session.serve();
+    close(&mut session);
+}
 
-        // Closing the document and its pages is a call into the library too.
-        {
-            let _exclusive = exclusive();
+/// Closes the document of a session, which is a call into the library too.
+fn close(session: &mut Option<Session<'_, '_>>) {
+    if session.is_some() {
+        let _exclusive = exclusive();
 
-            drop(session);
-        }
-
-        if exit == Exit::Shutdown {
-            return;
-        }
+        *session = None;
     }
 }
 
@@ -244,6 +257,7 @@ fn describe(document: &PdfDocument, id: u64, path: &Path) -> DocInfo {
         title,
         pages,
         outline,
+        file: file_id(path).ok(),
     }
 }
 
@@ -273,13 +287,6 @@ fn collect_outline(first: PdfBookmark, depth: u16, out: &mut Vec<OutlineItem>) {
 
         next = bookmark.next_sibling();
     }
-}
-
-#[derive(PartialEq)]
-enum Exit {
-    /// Another document is waiting in the queue.
-    Reopen,
-    Shutdown,
 }
 
 enum Task {
@@ -360,20 +367,20 @@ struct Session<'s, 'p> {
 }
 
 impl<'p> Session<'_, 'p> {
-    fn serve(&mut self) -> Exit {
+    /// Works through the queue until another document is to be opened.
+    /// `None` means shut down.
+    fn serve(&mut self) -> Option<Open> {
         loop {
             let task = {
-                let Ok(mut queue) = self.shared.queue.lock() else {
-                    return Exit::Shutdown;
-                };
+                let mut queue = self.shared.queue.lock().ok()?;
 
                 loop {
                     if queue.shutdown {
-                        return Exit::Shutdown;
+                        return None;
                     }
 
-                    if queue.open.is_some() {
-                        return Exit::Reopen;
+                    if let Some(open) = queue.open.take() {
+                        return Some(open);
                     }
 
                     // Left over from a document that has since been replaced.
@@ -423,10 +430,7 @@ impl<'p> Session<'_, 'p> {
                         break Task::Tidy;
                     }
 
-                    let Ok(guard) = self.shared.wake.wait(queue) else {
-                        return Exit::Shutdown;
-                    };
-                    queue = guard;
+                    queue = self.shared.wake.wait(queue).ok()?;
                 }
             };
 
@@ -665,6 +669,13 @@ impl<'p> Session<'_, 'p> {
         let page_count = self.info.pages.len() as u32;
 
         self.job = Some(match job {
+            Job::Export { dest } if same_file(&dest, &self.info.path) => {
+                (self.emit)(Event::JobFailed {
+                    kind: JobKind::Export,
+                    error: OVERWRITES_SOURCE.into(),
+                });
+                return;
+            }
             Job::Export { dest } => Active::Export {
                 dest,
                 page: 0,

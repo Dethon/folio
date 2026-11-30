@@ -4,15 +4,20 @@
 mod app;
 mod bench;
 mod engine;
+mod file_id;
 mod graphics;
+mod instance;
+mod store;
 mod trace;
 mod ui;
+mod update;
 mod web;
 
 use std::path::PathBuf;
 use std::sync::mpsc;
 
 use engine::{Engine, Event};
+use store::Store;
 
 const USAGE: &str = "\
 Folio — a fast PDF reader
@@ -64,11 +69,12 @@ fn main() -> iced::Result {
             "--sidebar" => options.sidebar = args.next(),
             "--print" => options.print = true,
             // Undocumented development aids: start with everything selected;
-            // start with a search made; render one frame to a PNG and exit;
+            // start with a search made; start with slides; render one frame to a PNG and exit;
             // scroll through the document for a number of frames and exit;
             // time the engine on a document, without a window.
             "--select-all" => options.select_all = true,
             "--find" => options.find = args.next(),
+            "--slides" => options.slides = true,
             "--screenshot" => options.screenshot = args.next().map(PathBuf::from),
             "--bench" => match args.next() {
                 Some(input) => std::process::exit(bench::run(input.into())),
@@ -78,6 +84,25 @@ fn main() -> iced::Result {
                 options.scroll_test = args.next().and_then(|value| value.parse().ok());
             }
             _ => options.file = Some(PathBuf::from(arg)),
+        }
+    }
+
+    // The development aids are to come out the same every time, and leave
+    // nothing behind.
+    if options.screenshot.is_none() && options.scroll_test.is_none() {
+        options.store = Store::of_user();
+        options.updates = true;
+
+        // Asked for nothing but a file that is open already, go to it.
+        if let Some(file) = &options.file
+            && std::env::args_os().len() == 2
+            && instance::show(file)
+        {
+            return Ok(());
+        }
+
+        if options.file.is_none() {
+            options.file = std::env::var_os(update::REOPEN).map(PathBuf::from);
         }
     }
 

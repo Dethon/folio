@@ -1,5 +1,8 @@
 //! Application state and the message loop.
 
+mod slides;
+mod updates;
+
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +17,15 @@ use iced::window;
 use iced::{Element, Size, Subscription, Task};
 
 use crate::engine::{self, DocInfo, Engine, JobKind, Target, print};
+use crate::instance;
+use crate::store::{Settings, Store};
 use crate::trace;
 use crate::ui::theme::Palette;
-use crate::ui::viewer::{Fit, Interaction, Viewer};
+use crate::ui::viewer::{Fit, Interaction, Place, Viewer};
 use crate::ui::{self, icon, sidebar};
+use crate::update::Found;
 use crate::web;
+use updates::Updates;
 
 /// Options taken from the command line.
 #[derive(Debug, Clone, Default)]
@@ -44,6 +51,12 @@ pub struct Options {
     /// Device pixels per logical pixel on the display the window is likely
     /// to open on, when that can be told before there is a window.
     pub scale_factor: Option<f32>,
+    /// Development aid: start with the document shown as slides.
+    pub slides: bool,
+    /// Where settings and places are kept; by default, nowhere.
+    pub store: Store,
+    /// Whether new versions may be looked for, should the settings agree.
+    pub updates: bool,
 }
 
 /// Carries a value that cannot be cloned through a message, which must be.
@@ -94,6 +107,23 @@ pub enum Message {
     PrintOwner(isize),
     PrintTarget(Once<Result<Option<print::Target>, String>>),
     ToggleTheme,
+    ToggleTwoUp,
+    /// Shows the document as slides, from the first page.
+    StartSlides,
+    ToggleSettings,
+    RememberPlaces(bool),
+    ForgetPlaces,
+    CheckForUpdates(bool),
+    /// It is time to look for a new version, if it has been a while.
+    UpdatesDue,
+    CheckNow,
+    UpdateFound {
+        found: Found,
+        asked: bool,
+    },
+    InstallUpdate,
+    OpenReleasePage,
+    DismissUpdate,
     Find,
     FindInput(String),
     /// Enter in the find field.
@@ -102,6 +132,10 @@ pub enum Message {
     Escape,
     Key(keyboard::Event),
     FileDropped(PathBuf),
+    /// The window is there.
+    WindowOpened,
+    /// The user asked for the window to close.
+    Close,
     ScaleFactor(f32),
     Tick(Instant),
     /// A frame of the scroll test.
@@ -155,6 +189,16 @@ pub struct App {
     pub find: Find,
     pub toast: Option<Toast>,
     pub opening: Option<PathBuf>,
+    store: Store,
+    /// The settings when last read: other windows may have changed them.
+    pub settings: Settings,
+    pub settings_open: bool,
+    pub updates: Updates,
+    /// The document that was open when the places were cleared, which is not
+    /// to be remembered after all.
+    forgotten: Option<u64>,
+    /// How far the wheel has been turned towards another slide, in notches.
+    turned: f32,
     modifiers: keyboard::Modifiers,
     options: Options,
     /// Frames to wait before taking the requested screenshot.
@@ -166,6 +210,9 @@ pub struct App {
 
 /// The size the window opens at, in logical pixels.
 const WINDOW: Size = Size::new(1180.0, 840.0);
+
+/// The smallest it can be made, which the whole toolbar fits in.
+const MIN_WINDOW: Size = Size::new(640.0, 380.0);
 
 /// Distance the scroll test moves per frame, in logical pixels.
 const SCROLL_TEST_STEP: f32 = 30.0;
@@ -206,13 +253,17 @@ impl App {
             }
         });
 
+        let store = options.store.clone();
+        let settings = store.settings();
+        let look_for_updates = options.updates;
+
         let mut app = Self {
             engine,
             events,
             pending,
             viewer: Viewer::default(),
             sidebar: sidebar::State::default(),
-            palette: if options.light {
+            palette: if options.light || settings.light {
                 Palette::LIGHT
             } else {
                 Palette::DARK
@@ -221,6 +272,12 @@ impl App {
             find: Find::default(),
             toast: None,
             opening: None,
+            store,
+            settings,
+            settings_open: false,
+            updates: Updates::default(),
+            forgotten: None,
+            turned: 0.0,
             modifiers: keyboard::Modifiers::default(),
             options,
             screenshot_countdown: None,
@@ -259,7 +316,13 @@ impl App {
             .and_then(window::scale_factor)
             .map(Message::ScaleFactor);
 
-        (app, Task::batch([events, scale]))
+        let updates = if look_for_updates {
+            updates::schedule()
+        } else {
+            Task::none()
+        };
+
+        (app, Task::batch([events, scale, updates]))
     }
 
     pub fn title(&self) -> String {
@@ -300,13 +363,53 @@ impl App {
     }
 
     fn open(&mut self, path: PathBuf) {
+        // It may be the same document, to be read from where it is now.
+        self.remember_place();
+
+        let plan = self.plan(self.store.place(&path));
+
         self.opening = Some(path.clone());
-        self.engine.open(path, Some(self.plan()));
+        self.engine.open(path, Some(plan));
+    }
+
+    /// Remembers where the reader is, for when they open the document again.
+    /// If that cannot be saved, there is nothing for them to do about it.
+    fn remember_place(&self) {
+        if let Some(doc) = self.document()
+            && self.forgotten != Some(doc.id)
+        {
+            let _ = self.store.remember(&doc.path, self.viewer.place());
+        }
+    }
+
+    fn change_settings(&mut self, change: impl Fn(&mut Settings)) {
+        change(&mut self.settings);
+
+        if let Err(error) = self.store.change(change) {
+            self.notify(
+                format!("The settings could not be saved. {error}"),
+                Tone::Error,
+            );
+        }
+    }
+
+    /// Lets other processes find the window by the document in it.
+    fn mark_window(&self) -> Task<Message> {
+        let file = self.document().and_then(|doc| doc.file);
+
+        window::oldest()
+            .and_then(move |id| {
+                window::run(id, move |window| {
+                    instance::mark(window_handle(window), file);
+                })
+            })
+            .discard()
     }
 
     /// Works out what a document about to be opened will be asked for
-    /// first, by laying it out in a view the shape of this one.
-    fn plan(&self) -> engine::Plan {
+    /// first, by laying it out in a view the shape of this one, at the place
+    /// it will be shown from.
+    fn plan(&self, place: Option<Place>) -> engine::Plan {
         let mut options = self.options.clone();
         let viewport = self.viewer.viewport();
         let scale_factor = self.viewer.scale_factor();
@@ -321,7 +424,7 @@ impl App {
             sidebar.open = open;
             sidebar.height = height;
 
-            present(&mut viewer, &mut sidebar, &mut options, doc.clone());
+            present(&mut viewer, &mut sidebar, &mut options, doc.clone(), place);
 
             let thumbnails = sidebar_thumbnails(&sidebar, &viewer);
 
@@ -511,6 +614,12 @@ impl App {
                     trace::mark("first frame drawn");
                     self.viewer.set_viewport(size);
                 }
+                // Nothing else can be done to a slide.
+                Interaction::Turned { notches } => self.slide_turned(notches),
+                Interaction::Pressed { at, .. } if self.viewer.slide().is_some() => {
+                    self.slide_pressed(at);
+                }
+                _ if self.viewer.slide().is_some() => {}
                 Interaction::Scrolled { dx, dy } => self.viewer.scroll_by(dx, dy),
                 Interaction::Zoomed { factor, at } => self.viewer.zoom_by(factor, Some(at)),
                 Interaction::Pressed {
@@ -667,7 +776,44 @@ impl App {
                 } else {
                     Palette::DARK
                 };
+
+                let light = !self.palette.is_dark;
+
+                self.change_settings(|settings| settings.light = light);
             }
+            Message::ToggleTwoUp => self.viewer.set_two_up(!self.viewer.is_two_up()),
+            Message::StartSlides => return self.start_slides(0),
+            Message::ToggleSettings => {
+                self.settings_open = !self.settings_open;
+
+                // Another window may have changed them.
+                if self.settings_open {
+                    self.settings = self.store.settings();
+                    self.updates.status = None;
+                }
+            }
+            Message::RememberPlaces(remember) => {
+                self.change_settings(|settings| settings.remember_places = remember);
+            }
+            Message::ForgetPlaces => match self.store.forget_places() {
+                Ok(()) => {
+                    self.forgotten = self.document().map(|doc| doc.id);
+                    self.notify("Reading positions cleared", Tone::Info);
+                }
+                Err(error) => self.notify(
+                    format!("The reading positions could not be cleared. {error}"),
+                    Tone::Error,
+                ),
+            },
+            Message::CheckForUpdates(check) => {
+                self.change_settings(|settings| settings.check_for_updates = check);
+            }
+            Message::UpdatesDue => return self.updates_due(),
+            Message::CheckNow => return self.check_for_updates(true),
+            Message::UpdateFound { found, asked } => self.update_found(found, asked),
+            Message::InstallUpdate => return self.install_update(),
+            Message::OpenReleasePage => self.open_release_page(),
+            Message::DismissUpdate => self.dismiss_update(),
             Message::Find => return self.open_find(),
             Message::FindInput(query) => {
                 self.find.query = query;
@@ -679,6 +825,15 @@ impl App {
             }
             Message::FindStep(direction) => self.viewer.step_match(direction),
             Message::Escape => {
+                if self.viewer.slide().is_some() {
+                    return self.end_slides();
+                }
+
+                if self.settings_open {
+                    self.settings_open = false;
+                    return Task::none();
+                }
+
                 if self.find.open {
                     return self.close_find();
                 }
@@ -693,6 +848,11 @@ impl App {
             }
             Message::Key(_) => {}
             Message::FileDropped(path) => self.open(path),
+            Message::WindowOpened => return self.mark_window(),
+            Message::Close => {
+                self.remember_place();
+                return iced::exit();
+            }
             Message::ScaleFactor(scale_factor) => self.set_scale_factor(scale_factor),
             Message::Tick(now) => {
                 if self
@@ -757,9 +917,38 @@ impl App {
         match event {
             engine::Event::Opened(doc) => {
                 trace::mark("opened received");
-                self.opening = None;
 
-                present(&mut self.viewer, &mut self.sidebar, &mut self.options, doc);
+                // Unless the user has gone on to open another.
+                if self.opening.as_ref() == Some(&doc.path) {
+                    self.opening = None;
+                }
+
+                // The reader may have moved on while it was being opened.
+                if self.document().is_some_and(|old| old.path != doc.path) {
+                    self.remember_place();
+                }
+
+                // What was being done with the last document was dropped
+                // along with it, and will not be heard of again.
+                if self.is_working() {
+                    self.toast = None;
+                }
+
+                let window = if self.viewer.slide().is_some() {
+                    slides::leave_full_screen()
+                } else {
+                    Task::none()
+                };
+
+                let place = self.store.place(&doc.path);
+
+                present(
+                    &mut self.viewer,
+                    &mut self.sidebar,
+                    &mut self.options,
+                    doc,
+                    place,
+                );
 
                 self.refresh_page_input();
 
@@ -779,10 +968,23 @@ impl App {
                     Task::none()
                 };
 
-                return Task::batch([sidebar::reset_scroll(), print]);
+                let slides = if std::mem::take(&mut self.options.slides) {
+                    self.start_slides(self.viewer.current_page())
+                } else {
+                    Task::none()
+                };
+
+                return Task::batch([
+                    sidebar::reset_scroll(),
+                    print,
+                    window.chain(slides),
+                    self.mark_window(),
+                ]);
             }
             engine::Event::OpenFailed { path, error } => {
-                self.opening = None;
+                if self.opening.as_ref() == Some(&path) {
+                    self.opening = None;
+                }
 
                 let name = path
                     .file_name()
@@ -919,6 +1121,10 @@ impl App {
     }
 
     fn key_pressed(&mut self, key: Key, modifiers: keyboard::Modifiers) -> Task<Message> {
+        if self.viewer.slide().is_some() {
+            return self.slide_key_pressed(key, modifiers);
+        }
+
         let command = modifiers.command();
         let step = if modifiers.shift() { -1 } else { 1 };
 
@@ -943,6 +1149,12 @@ impl App {
             Key::Character("0") if command => self.viewer.zoom_to(1.0, None),
             Key::Character("1") if command => self.viewer.set_fit(Fit::Width),
             Key::Character("2") if command => self.viewer.set_fit(Fit::Page),
+            Key::Character("3") if command => return self.handle(Message::ToggleTwoUp),
+            Key::Character(",") if command => return self.handle(Message::ToggleSettings),
+            Key::Named(Named::F5) if modifiers.shift() => {
+                return self.start_slides(self.viewer.current_page());
+            }
+            Key::Named(Named::F5) => return self.start_slides(0),
             Key::Named(Named::ArrowDown) => self.viewer.scroll_by(0.0, 56.0),
             Key::Named(Named::ArrowUp) => self.viewer.scroll_by(0.0, -56.0),
             Key::Named(Named::ArrowRight) => self.viewer.scroll_by(56.0, 0.0),
@@ -960,16 +1172,21 @@ impl App {
     }
 }
 
-/// Shows a newly loaded document: from the top, or the first time, the way
-/// the command line asked.
+/// Shows a newly loaded document: from `place`, or else the top. The first
+/// time, what the command line asked for comes before either.
 fn present(
     viewer: &mut Viewer,
     sidebar: &mut sidebar::State,
     options: &mut Options,
     doc: Arc<DocInfo>,
+    place: Option<Place>,
 ) {
     sidebar.set_document(&doc);
     viewer.set_document(doc);
+
+    if let Some(place) = place {
+        viewer.restore(place);
+    }
 
     match options.sidebar.take().as_deref() {
         Some("pages") => sidebar.show(sidebar::Tab::Pages),
@@ -992,7 +1209,7 @@ fn present(
 
 /// Pages whose thumbnails the sidebar is showing.
 fn sidebar_thumbnails(sidebar: &sidebar::State, viewer: &Viewer) -> Range<u32> {
-    if sidebar.open && sidebar.tab == sidebar::Tab::Pages {
+    if sidebar.open && sidebar.tab == sidebar::Tab::Pages && viewer.slide().is_none() {
         let rows = sidebar.visible_rows(viewer.page_count() as usize);
         rows.start as u32..rows.end as u32
     } else {
@@ -1026,6 +1243,8 @@ fn window_event(
 ) -> Option<Message> {
     match event {
         iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+        iced::Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened),
+        iced::Event::Window(window::Event::CloseRequested) => Some(Message::Close),
         iced::Event::Window(window::Event::Rescaled(scale_factor)) => {
             Some(Message::ScaleFactor(scale_factor))
         }
@@ -1096,10 +1315,12 @@ pub fn run(options: Options) -> iced::Result {
         })
         .window(window::Settings {
             size: WINDOW,
-            min_size: Some(Size::new(560.0, 380.0)),
+            min_size: Some(MIN_WINDOW),
             icon: window_icon(),
             ..window::Settings::default()
         })
+        // There are things to save first: see `Message::Close`.
+        .exit_on_close_request(false)
         .run()
 }
 
@@ -1107,6 +1328,7 @@ pub fn run(options: Options) -> iced::Result {
 mod tests {
     use super::*;
     use crate::engine::tests::fixture_path;
+    use crate::store::tests::Scratch;
     use crate::ui::viewer::tests::on_screen;
 
     /// Runs updates until `done`, as the engine's wake-ups would.
@@ -1207,6 +1429,244 @@ mod tests {
         let place = on_screen(&app.viewer, 1, 0.0, 52.0);
 
         assert!(place.y > 0.0 && place.y < 30.0, "{place:?}");
+    }
+
+    #[test]
+    fn a_file_it_cannot_open_leaves_the_document_as_it_was() {
+        let (mut app, _) = App::boot(Options {
+            file: Some(fixture_path()),
+            ..Options::default()
+        });
+
+        settle(&mut app, |app| app.document().is_some());
+
+        let _ = app.update(Message::Open(Some("no-such-file.pdf".into())));
+
+        settle(&mut app, |app| app.toast.is_some());
+        assert!(app.document().is_some() && app.opening.is_none());
+
+        // Pages not seen before still come.
+        app.viewer.go_to_page(2);
+        let _ = app.update(Message::Zoom(1));
+
+        settle(&mut app, |app| app.viewer.is_complete());
+    }
+
+    #[test]
+    fn progress_ends_with_the_document() {
+        let (mut app, _) = App::boot(Options {
+            file: Some(fixture_path()),
+            ..Options::default()
+        });
+
+        settle(&mut app, |app| app.document().is_some());
+
+        let first = app.document().map(|doc| doc.id);
+
+        app.toast = Some(Toast {
+            text: "Printing…".into(),
+            tone: Tone::Info,
+            expires: None,
+            progress: Some(0.5),
+        });
+
+        let _ = app.update(Message::Open(Some(fixture_path())));
+
+        settle(&mut app, |app| app.document().map(|doc| doc.id) != first);
+        assert!(app.toast.is_none());
+    }
+
+    /// The sample document, open and drawn, with `scratch` to remember it in.
+    fn reading(scratch: &Scratch, page: Option<u32>) -> App {
+        let (mut app, _) = App::boot(Options {
+            file: Some(fixture_path()),
+            store: scratch.0.clone(),
+            page,
+            ..Options::default()
+        });
+
+        settle(&mut app, |app| {
+            app.document().is_some() && app.viewer.is_complete()
+        });
+        app
+    }
+
+    #[test]
+    fn reopens_a_document_where_it_was_left() {
+        let scratch = Scratch::new("reopen");
+        let mut app = reading(&scratch, None);
+
+        assert_eq!(app.viewer.current_page(), 0);
+
+        app.viewer.zoom_to(1.5, None);
+        app.viewer.go_to_page(2);
+
+        let place = app.viewer.place();
+        let _ = app.update(Message::Close);
+
+        let mut app = reading(&scratch, None);
+
+        assert_eq!(app.viewer.place().page, place.page);
+        assert_eq!(app.viewer.zoom(), 1.5);
+        assert_eq!(app.page_input, "3");
+
+        // Opening it once more keeps the place it is at by now.
+        app.viewer.go_to_page(1);
+
+        let id = app.document().map(|doc| doc.id);
+        let _ = app.update(Message::Open(Some(fixture_path())));
+
+        settle(&mut app, |app| app.document().map(|doc| doc.id) != id);
+        assert_eq!(app.viewer.current_page(), 1);
+
+        // The command line comes first.
+        assert_eq!(reading(&scratch, Some(1)).viewer.current_page(), 0);
+    }
+
+    #[test]
+    fn has_the_first_screen_of_the_place_rendered_ahead() {
+        let scratch = Scratch::new("ahead");
+
+        scratch
+            .0
+            .remember(
+                &fixture_path(),
+                Place {
+                    page: 1,
+                    top: 0.0,
+                    zoom: 0.5,
+                    fit: Fit::Manual,
+                    two_up: true,
+                },
+            )
+            .unwrap();
+
+        let (app, _) = App::boot(Options {
+            file: Some(fixture_path()),
+            store: scratch.0.clone(),
+            ..Options::default()
+        });
+        let doc = crate::engine::tests::open_fixture().doc;
+        let planned = app.plan(scratch.0.place(&fixture_path()))(&doc);
+        let mut viewer = Viewer::default();
+
+        viewer.set_viewport(app.viewer.viewport());
+        viewer.set_document(doc);
+        viewer.restore(scratch.0.place(&fixture_path()).unwrap());
+
+        assert!(viewer.is_two_up());
+        assert_eq!(planned.tiles, viewer.wanted(0..0).tiles);
+    }
+
+    #[test]
+    fn cleared_places_stay_cleared() {
+        let scratch = Scratch::new("cleared");
+        let mut app = reading(&scratch, None);
+
+        app.viewer.go_to_page(2);
+        app.remember_place();
+        assert!(scratch.0.place(&fixture_path()).is_some());
+
+        let _ = app.update(Message::ForgetPlaces);
+        let _ = app.update(Message::Close);
+        assert_eq!(scratch.0.place(&fixture_path()), None);
+    }
+
+    #[test]
+    fn remembers_its_theme() {
+        let scratch = Scratch::new("theme");
+        let boot = || {
+            App::boot(Options {
+                store: scratch.0.clone(),
+                ..Options::default()
+            })
+            .0
+        };
+
+        assert!(boot().palette.is_dark);
+
+        let _ = boot().update(Message::ToggleTheme);
+        assert!(!boot().palette.is_dark);
+
+        let _ = boot().update(Message::ToggleTheme);
+        assert!(boot().palette.is_dark);
+    }
+
+    fn press(app: &mut App, key: Named) {
+        let _ = app.key_pressed(Key::Named(key), keyboard::Modifiers::default());
+        let _ = app.update(Message::Engine);
+    }
+
+    #[test]
+    fn shows_slides() {
+        let scratch = Scratch::new("slides");
+        let mut app = reading(&scratch, Some(2));
+
+        let _ = app.update(Message::Find);
+        press(&mut app, Named::F5);
+        assert_eq!(app.viewer.slide(), Some(0));
+
+        for (key, page) in [
+            (Named::ArrowLeft, 0),
+            (Named::Space, 1),
+            (Named::Enter, 2),
+            (Named::ArrowDown, 2),
+            (Named::Home, 0),
+            (Named::End, 2),
+            (Named::Backspace, 1),
+        ] {
+            press(&mut app, key);
+            assert_eq!(app.viewer.slide(), Some(page), "{key:?}");
+        }
+
+        // A touchpad turns the wheel a little at a time.
+        for (notches, page) in [
+            (0.6, 1),
+            (0.6, 2),
+            (-0.6, 2),
+            (0.6, 2),
+            (-0.6, 2),
+            (-0.6, 1),
+        ] {
+            let _ = app.update(Message::Viewer(Interaction::Turned { notches }));
+            assert_eq!(app.viewer.slide(), Some(page), "{notches}");
+        }
+
+        // A click on nothing in particular moves on. Scrolling does nothing.
+        let _ = app.update(Message::Viewer(Interaction::Pressed {
+            at: iced::Point::ORIGIN,
+            granularity: engine::Granularity::Word,
+            extend: false,
+        }));
+        let _ = app.update(Message::Viewer(Interaction::Scrolled { dx: 0.0, dy: 9.0 }));
+        assert_eq!(app.viewer.slide(), Some(2));
+
+        // Escape ends the slides first, and only then closes the find bar.
+        let _ = app.update(Message::Escape);
+        assert_eq!((app.viewer.slide(), app.find.open), (None, true));
+        assert_eq!(app.viewer.current_page(), 2);
+
+        let _ = app.update(Message::Escape);
+        assert!(!app.find.open);
+
+        // From the page being read.
+        app.viewer.go_to_page(1);
+        let _ = app.key_pressed(Key::Named(Named::F5), keyboard::Modifiers::SHIFT);
+        assert_eq!(app.viewer.slide(), Some(1));
+    }
+
+    #[test]
+    fn another_document_ends_the_slides() {
+        let scratch = Scratch::new("slides-end");
+        let mut app = reading(&scratch, None);
+        let first = app.document().map(|doc| doc.id);
+
+        press(&mut app, Named::F5);
+
+        let _ = app.update(Message::FileDropped(fixture_path()));
+
+        settle(&mut app, |app| app.document().map(|doc| doc.id) != first);
+        assert_eq!(app.viewer.slide(), None);
     }
 
     #[test]

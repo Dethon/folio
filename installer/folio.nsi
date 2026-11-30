@@ -7,9 +7,17 @@
 ;   OUTFILE   where to write the installer
 ;   PUBLISHER (optional) the name shown as publisher in Windows' app list
 ;
+; Folio updates itself by running a downloaded installer with
+;   /S /relaunch
+; and quitting: the installer then waits for it to close, and opens the new
+; version when done. Should it fail, it opens the one that is there. Either
+; inherits FOLIO_REOPEN, which names the document to open.
+;
 ; Installs for the current user only, so it never asks for administrator
 ; rights. Everything it writes lives under the install directory and HKCU,
-; and the uninstaller removes exactly that.
+; and the uninstaller removes exactly that, along with any installers Folio
+; has downloaded. Settings and reading positions, in %LOCALAPPDATA%\Folio, are
+; kept for a reinstall.
 
 Unicode true
 ManifestDPIAware true
@@ -51,6 +59,11 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
+
+; How long a copy of Folio that is quitting gets to let go of its files:
+; tries, a quarter of a second apart.
+!define WAIT_TRIES 60
 
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
@@ -76,17 +89,43 @@ VIAddVersionKey "FileVersion" "${VERSION}"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 !macroend
 
+; Opens Folio again if it started this installer to update itself. After an
+; install with pages, the last of them offers to.
+!macro Relaunch
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/relaunch" $R1
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\${EXE}"'
+  ${EndIf}
+!macroend
+
 Section "Install"
   SetOutPath "$INSTDIR"
 
-  ; A running copy keeps its files locked. Report that plainly rather than
-  ; leaving a half-updated install behind.
+  ; A running copy keeps its files locked. One that is quitting, as when it
+  ; updates itself, is waited for; otherwise report that plainly rather than
+  ; leaving a half-updated install behind. The program comes first: while it
+  ; is locked, nothing has been replaced.
   SetOverwrite try
-  ClearErrors
-  File "${DIST}\${EXE}"
-  File "${DIST}\pdfium.dll"
-  IfErrors 0 files_ok
+  StrCpy $R0 0
+  retry:
+    ClearErrors
+    File "${DIST}\${EXE}"
+    ; Asking about the error flag clears it, so each file is asked about once.
+    IfErrors locked
+    File "${DIST}\pdfium.dll"
+    IfErrors locked files_ok
+  locked:
+    ; Only an update has a copy to wait for.
+    ${If} ${Silent}
+    ${AndIf} $R0 < ${WAIT_TRIES}
+      IntOp $R0 $R0 + 1
+      Sleep 250
+      Goto retry
+    ${EndIf}
     MessageBox MB_OK|MB_ICONEXCLAMATION "${NAME} is running. Close it and run Setup again." /SD IDOK
+    !insertmacro Relaunch
     Abort "${NAME} is running."
   files_ok:
   SetOverwrite on
@@ -139,6 +178,10 @@ Section "Install"
   !insertmacro RefreshShell
 SectionEnd
 
+Function .onInstSuccess
+  !insertmacro Relaunch
+FunctionEnd
+
 Section "Uninstall"
   ClearErrors
   Delete "$INSTDIR\${EXE}"
@@ -156,6 +199,10 @@ Section "Uninstall"
   ; Only the files above are removed, and the directory only if that leaves
   ; it empty: it may be a folder the user chose that holds other things.
   RMDir "$INSTDIR"
+
+  Delete "$LOCALAPPDATA\${NAME}\updates\${NAME}-*-setup.exe"
+  Delete "$LOCALAPPDATA\${NAME}\updates\*.part"
+  RMDir "$LOCALAPPDATA\${NAME}\updates"
 
   Delete "$SMPROGRAMS\${NAME}.lnk"
 
