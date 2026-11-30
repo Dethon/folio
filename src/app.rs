@@ -354,6 +354,13 @@ impl App {
         });
     }
 
+    /// Whether the document is being exported or printed.
+    pub fn is_working(&self) -> bool {
+        self.toast
+            .as_ref()
+            .is_some_and(|toast| toast.progress.is_some())
+    }
+
     /// Goes where a link leads.
     fn follow(&mut self, target: Target) {
         // What the press that clicked the link began to select.
@@ -757,7 +764,17 @@ impl App {
         match event {
             engine::Event::Opened(doc) => {
                 trace::mark("opened received");
-                self.opening = None;
+
+                // Unless the user has gone on to open another.
+                if self.opening.as_ref() == Some(&doc.path) {
+                    self.opening = None;
+                }
+
+                // What was being done with the last document was dropped
+                // along with it, and will not be heard of again.
+                if self.is_working() {
+                    self.toast = None;
+                }
 
                 present(&mut self.viewer, &mut self.sidebar, &mut self.options, doc);
 
@@ -782,7 +799,9 @@ impl App {
                 return Task::batch([sidebar::reset_scroll(), print]);
             }
             engine::Event::OpenFailed { path, error } => {
-                self.opening = None;
+                if self.opening.as_ref() == Some(&path) {
+                    self.opening = None;
+                }
 
                 let name = path
                     .file_name()
@@ -1207,6 +1226,51 @@ mod tests {
         let place = on_screen(&app.viewer, 1, 0.0, 52.0);
 
         assert!(place.y > 0.0 && place.y < 30.0, "{place:?}");
+    }
+
+    #[test]
+    fn a_file_it_cannot_open_leaves_the_document_as_it_was() {
+        let (mut app, _) = App::boot(Options {
+            file: Some(fixture_path()),
+            ..Options::default()
+        });
+
+        settle(&mut app, |app| app.document().is_some());
+
+        let _ = app.update(Message::Open(Some("no-such-file.pdf".into())));
+
+        settle(&mut app, |app| app.toast.is_some());
+        assert!(app.document().is_some() && app.opening.is_none());
+
+        // Pages not seen before still come.
+        app.viewer.go_to_page(2);
+        let _ = app.update(Message::Zoom(1));
+
+        settle(&mut app, |app| app.viewer.is_complete());
+    }
+
+    #[test]
+    fn progress_ends_with_the_document() {
+        let (mut app, _) = App::boot(Options {
+            file: Some(fixture_path()),
+            ..Options::default()
+        });
+
+        settle(&mut app, |app| app.document().is_some());
+
+        let first = app.document().map(|doc| doc.id);
+
+        app.toast = Some(Toast {
+            text: "Printing…".into(),
+            tone: Tone::Info,
+            expires: None,
+            progress: Some(0.5),
+        });
+
+        let _ = app.update(Message::Open(Some(fixture_path())));
+
+        settle(&mut app, |app| app.document().map(|doc| doc.id) != first);
+        assert!(app.toast.is_none());
     }
 
     #[test]

@@ -265,16 +265,11 @@ impl Engine {
         self.shared.wake.notify_one();
     }
 
-    /// Opens a document, replacing the current one and cancelling its work.
-    /// With a `plan`, rendering starts before [`Event::Opened`] is answered.
+    /// Opens a document, replacing the current one and cancelling its work;
+    /// if it cannot be opened, the current one carries on as it was. With a
+    /// `plan`, rendering starts before [`Event::Opened`] is answered.
     pub fn open(&self, path: PathBuf, plan: Option<Plan>) {
-        self.with_queue(|queue| {
-            queue.open = Some(Open { path, plan });
-            queue.wanted = Wanted::default();
-            queue.copy = None;
-            queue.search = None;
-            queue.jobs.clear();
-        });
+        self.with_queue(|queue| queue.open = Some(Open { path, plan }));
     }
 
     /// Replaces the set of content the UI is missing from document `doc`.
@@ -1005,6 +1000,73 @@ pub(crate) mod tests {
 
         drop(fixture);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_open_leaves_the_open_document_working() {
+        let fixture = open_fixture();
+        let dest = std::env::temp_dir().join(format!("folio-kept-{}.md", std::process::id()));
+
+        // Work asked for just before has to survive as well, whether or not
+        // it was begun.
+        fixture.engine.export_markdown(dest.clone());
+        fixture.engine.search(7, "paragraph".into(), 0);
+        fixture.engine.open(PathBuf::from("no-such-file.pdf"), None);
+
+        let (mut failed, mut exported, mut searched) = (false, false, false);
+
+        while !(failed && exported && searched) {
+            match fixture
+                .events
+                .recv_timeout(Duration::from_secs(20))
+                .expect("engine answered in time")
+            {
+                Event::OpenFailed { .. } => failed = true,
+                Event::Exported(_) => exported = true,
+                Event::SearchDone { search: 7, .. } => searched = true,
+                _ => {}
+            }
+        }
+
+        let _ = std::fs::remove_file(dest);
+
+        fixture.want(Wanted {
+            texts: vec![1],
+            ..Wanted::default()
+        });
+
+        let page = fixture.wait(|event| match event {
+            Event::Text { page, .. } => Some(page),
+            _ => None,
+        });
+
+        assert_eq!(page, 1);
+    }
+
+    #[test]
+    fn opening_another_document_drops_the_work_on_the_first() {
+        let fixture = open_fixture();
+        let first = fixture.doc.id;
+
+        fixture.engine.search(7, "paragraph".into(), 0);
+        fixture.engine.open(fixture_path(), None);
+
+        let second = fixture.wait(|event| match event {
+            Event::Opened(doc) => Some(doc.id),
+            _ => None,
+        });
+
+        assert_ne!(first, second);
+
+        // Only the search asked for since answers.
+        fixture.engine.search(8, "paragraph".into(), 0);
+
+        let done = fixture.wait(|event| match event {
+            Event::SearchDone { search, .. } => Some(search),
+            _ => None,
+        });
+
+        assert_eq!(done, 8);
     }
 
     #[test]
